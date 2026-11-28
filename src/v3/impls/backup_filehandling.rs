@@ -39,11 +39,11 @@ pub async fn create_lockfile(backup_path: &Path, wait: bool) -> Result<LockFile,
                 match File::create(&path_lockfile) {
                     Ok(file) => file,
                     Err(e) => {
-                        return Err(CommonError::String(format!("Error creating lockfile {:?} - SKIP backup", e)));
+                        return Err(CommonError::String(format!("Error creating lockfile {:?}: {:?} - SKIP backup", path_lockfile, e)));
                     }
                 }
             } else {
-                return Err(CommonError::String(format!("Error opening lockfile {:?} - SKIP backup", e)));
+                return Err(CommonError::String(format!("Error opening lockfile {:?}: {:?} - SKIP backup", path_lockfile, e)));
             }
         }
     };
