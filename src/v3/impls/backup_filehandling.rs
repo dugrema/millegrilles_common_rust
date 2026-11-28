@@ -30,6 +30,9 @@ use crate::v3::impls::asyncio_ciphers::AsyncDecryptionReaderMgs4;
 pub async fn create_lockfile(backup_path: &Path, wait: bool) -> Result<LockFile, CommonError> {
     use std::fs::File;
 
+    debug!("Ensure backup path exists: {:?}", backup_path);
+    fs::create_dir_all(backup_path).await?;
+
     let mut path_lockfile = backup_path.to_owned();
     path_lockfile.push("backup.lock");
     let file = match File::open(&path_lockfile) {
