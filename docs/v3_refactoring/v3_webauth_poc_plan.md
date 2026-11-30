@@ -17,8 +17,8 @@ Provide a functional, decoupled, and lightweight implementation of the `v3` arch
 
 ## Implementation Roadmap
 
-### 1. Service Implementations (`src/v3/impls/`)
-We will implement the granular traits defined in `src/v3/traits.rs` using modern, decoupled dependencies.
+### 1. Service Implementations (`../../src/v3/impls`)
+We will implement the granular traits defined in `../../src/v3/traits.rs` using modern, decoupled dependencies.
 
 *   **`config_service.rs`**: 
     *   Implements `ConfigService`.
@@ -30,7 +30,7 @@ We will implement the granular traits defined in `src/v3/traits.rs` using modern
     *   Implements `PkiService` and `ChiffrageService`.
     *   Dependency: `CleChiffrageHandlerImpl` and `ValidateurX509Impl`.
 
-### 2. PoC Composition Root (`src/v3/composition_root_poc.rs`)
+### 2. PoC Composition Root (`../../src/v3/composition_root_poc.rs`)
 A dedicated entry point to wire these services together for the PoC.
 *   **Function `build_poc_context()`**:
     1.  Load `Configuration`.
