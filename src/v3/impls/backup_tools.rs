@@ -63,10 +63,12 @@ pub async fn sort_backup_file(
     idmg: &str,
     signing_key_path: &PathBuf,
     ca_path: &PathBuf,
+    x25519_key_path: &PathBuf,
+    mlkem_key_path: Option<&Path>,
     master_key_path: &Path,
     output_dir: &Path
 ) -> Result<(), CommonError> {
-    let signing_key = EnveloppePrivee::from_files_combined(signing_key_path, ca_path)?;
+    let signing_key = EnveloppePrivee::from_files_combined(signing_key_path, ca_path, x25519_key_path, mlkem_key_path)?;
     let master_key = load_master_key(master_key_path).await?;
     process_sort_backup_file(backup_file, idmg, &signing_key, &master_key, output_dir).await
 }

@@ -75,7 +75,7 @@ pub use tokio;
 // pub use tracing_subscriber;
 // pub use rustls;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::util::SubscriberInitExt;
 use crate::v3::impls::backup_tools::*;
 
@@ -101,12 +101,17 @@ async fn run_sort_backup_archive() {
     let output_dir = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/work/mgfold");
     let signing_key_path = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/work/mgfold/maitredescles.pem");
     let ca_path = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/work/mgfold/millegrille.pem");
+    // X25519 private key path — required for V2 decryption (D-014)
+    let x25519_key_path = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/work/mgfold/maitredescles-x25519.pem");
+    let mlkem_key_path: Option<&Path> = None; // optional, set to Some(&mlkem_path) if hybrid V2 is provisioned
     tokio::fs::create_dir_all(&output_dir).await.unwrap();
     sort_backup_file(
         backup_path.as_path(),
         IDMG,
         &signing_key_path,
         &ca_path,
+        &x25519_key_path,
+        mlkem_key_path,
         master_key_path.as_path(),
         output_dir.as_path()
     ).await.unwrap();

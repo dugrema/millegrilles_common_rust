@@ -140,19 +140,24 @@ fn charger_configuration_pki() -> Result<ConfigurationPki, String> {
         }
     };
 
+    // Chargement obligatoire de la cle de chiffrement classique (X25519 ou X448) — D-014
+    let x25519_keyfile = PathBuf::from(std::env::var("X25519KEYFILE").unwrap_or_else(|_| "/run/secrets/x25519.key.pem".into()));
+    // Chargement optionnel de la cle post-quantique (ML-KEM-512/768/1024) — detectee automatiquement
+    let mlkem_keyfile = std::env::var("MLKEMKEYFILE").ok().map(|p| PathBuf::from(p));
+
     // Preparer enveloppe privee
     let enveloppe_privee = match custom_certpath {
         false => {
             // We don't have a custom certificate path, try to load key/cert from same file
-            match EnveloppePrivee::from_files_combined(&keyfile, &ca_certfile) {
+            match EnveloppePrivee::from_files_combined(&keyfile, &ca_certfile, &x25519_keyfile, mlkem_keyfile.as_deref()) {
                 Ok(c) => c,
                 Err(_e) => {
                     // The key/cert may not be combined - try loading separately
-                    EnveloppePrivee::from_files(&certfile, &keyfile, &ca_certfile).expect("Erreur chargement cert/cle X509")
+                    EnveloppePrivee::from_files(&certfile, &keyfile, &ca_certfile, &x25519_keyfile, mlkem_keyfile.as_deref()).expect("Erreur chargement cert/cle X509")
                 }
             }
         }
-        true => EnveloppePrivee::from_files(&certfile, &keyfile, &ca_certfile).expect("Erreur chargement cert/cle X509")
+        true => EnveloppePrivee::from_files(&certfile, &keyfile, &ca_certfile, &x25519_keyfile, mlkem_keyfile.as_deref()).expect("Erreur chargement cert/cle X509")
     };
 
     // Perform complete certificate validation with CA for currrent date

@@ -372,6 +372,9 @@ pub const MAITREDESCLES_CHAMP_LISTE_HACHAGE_BYTES: &str = "liste_hachage_bytes";
 
 pub const COMMANDE_SAUVEGARDER_CLE: &str = "sauvegarderCle";
 pub const COMMANDE_AJOUTER_CLE_DOMAINES: &str = "ajouterCleDomaines";
+/// V2 key entry command (docs/pqc_design.md §6.2, D-013/D-014). Flat fields,
+/// no blob: carries the KeyMaster-facing V2 entry and the backup-key wrap.
+pub const COMMANDE_AJOUTER_CLE_DOMAINES_V2: &str = "ajouterCleDomainesV2";
 pub const REQUETE_CERT_MAITREDESCLES: &str = "certMaitreDesCles";
 pub const COMMANDE_CERT_MAITREDESCLES: &str = REQUETE_CERT_MAITREDESCLES;
 pub const COMMANDE_TRANSFERT_CLE: &str = "transfertCle";

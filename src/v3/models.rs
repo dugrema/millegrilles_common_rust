@@ -10,6 +10,7 @@ use chrono::serde::ts_milliseconds;
 use chrono::{DateTime, Utc};
 use jwt_simple::prelude::Deserialize;
 use millegrilles_cryptographie::chiffrage::FormatChiffrage;
+use millegrilles_cryptographie::cle_entree::CleEntreeV2;
 use millegrilles_cryptographie::chiffrage_cles::{CleDechiffrageX25519Impl, CleSecreteSerialisee};
 use millegrilles_cryptographie::maitredescles::{SignatureDomaines, generer_cle_avec_ca};
 use millegrilles_cryptographie::messages_structs::{DechiffrageInterMillegrilleOwned, MessageMilleGrillesOwned};
@@ -547,4 +548,75 @@ pub struct ConfigQueueV3 {
     pub ttl: Option<u32>,
     pub durable: bool,
     pub autodelete: bool,
+}
+
+/// V2 key entry command — `commande.MaitreDesCles.ajouterCleDomainesV2`
+/// (docs/pqc_design.md §6.2, §11.3; D-013/D-014).
+///
+/// Flat fields, no blob, no `SignatureDomaines`. Carries the KeyMaster-facing V2
+/// entry (for the symmetric service to decrypt with the KeyMaster's X25519 key).
+///
+/// **Backup fields are NOT in the command.** The client has no access to backup
+/// keys (not even the public component) — they are backend need-to-know only.
+/// The CA generates `backup_ct` and `backup_key_id` server-side during dispatch.
+///
+/// `senderIdmg` and `senderEdPub` are NOT part of the command: the CA and the
+/// symmetric service extract them from the validated sender certificate (§6.2.2).
+///
+/// The CA and symmetric components process this command independently on their own
+/// queues; only the CA is authoritative and replies (its keys are always restorable).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandeAjouterCleDomaineV2 {
+    /// Key entry format version (2).
+    #[serde(default = "version_cle_entree_defaut")]
+    pub version: u8,
+
+    /// `base64url(Ed25519 sign(blake2s-256("mg-key-" || json(domaines) || ephPub)))`
+    /// — 86 chars, also the key identifier (§4.4, §4.5).
+    pub key_id: String,
+
+    /// Domains the key grants access to. Part of the signed payload.
+    pub domaines: Vec<String>,
+
+    /// KeyMaster-facing wrap of the symmetric key (V2 key entry fields, §4.2).
+    /// Decrypted by the symmetric service with KeyMaster's classical (+PQC) private key.
+    ///
+    /// **Note:** The client does NOT have access to backup keys (not even the public
+    /// component). The CA creates the backup-wrapped payload server-side during V2
+    /// dispatch. Fields below are the KeyMaster-facing (client-provided) wrap only.
+    pub eph_pub: String,
+    pub eph_algo: String,
+    pub nonce: String,
+    pub ct: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_pub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_algo: Option<String>,
+}
+
+fn version_cle_entree_defaut() -> u8 { 2 }
+
+impl CommandeAjouterCleDomaineV2 {
+    pub const VERSION: u8 = 2;
+
+    /// Rebuild the KeyMaster-facing V2 key entry for `cle_entree` decryption (§4.2).
+    pub fn construire_entree(&self) -> CleEntreeV2 {
+        CleEntreeV2 {
+            keyId: self.key_id.clone(),
+            version: self.version,
+            domaines: self.domaines.clone(),
+            ephPub: self.eph_pub.clone(),
+            ephAlgo: self.eph_algo.clone(),
+            nonce: self.nonce.clone(),
+            ct: self.ct.clone(),
+            pqcPub: self.pqc_pub.clone(),
+            pqcAlgo: self.pqc_algo.clone(),
+        }
+    }
+
+    /// `keyId` is the key identifier in V2 — base64url of the signature itself (§4.5).
+    pub fn get_cle_id(&self) -> &str {
+        self.key_id.as_str()
+    }
 }
