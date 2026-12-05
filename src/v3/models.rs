@@ -1,4 +1,4 @@
-use crate::backup_v2::{FichierArchiveBackup, HeaderFichierArchive, TypeArchive};
+use crate::backup_v2::{FichierArchiveBackup, HeaderFichierArchive, InfoDerivationBackup, TypeArchive};
 use crate::certificats::VerificateurPermissions;
 use crate::common_messages::ResponseRequestDechiffrageV2Cle;
 use crate::error::Error as CommonError;
@@ -9,20 +9,20 @@ use bson::{Bson, Document, doc, serde_helpers::datetime::FromChrono04DateTime};
 use chrono::serde::ts_milliseconds;
 use chrono::{DateTime, Utc};
 use jwt_simple::prelude::Deserialize;
-use millegrilles_cryptographie::chiffrage::FormatChiffrage;
-use millegrilles_cryptographie::cle_entree::CleEntreeV2;
+use millegrilles_cryptographie::chiffrage::{CleSecrete, FormatChiffrage};
+use millegrilles_cryptographie::cle_entree::{CleEntreeV2, calculer_backup_key_id, deduire_secret_backup_domaine};
 use millegrilles_cryptographie::chiffrage_cles::{CleDechiffrageX25519Impl, CleSecreteSerialisee};
 use millegrilles_cryptographie::maitredescles::{SignatureDomaines, generer_cle_avec_ca};
 use millegrilles_cryptographie::messages_structs::{DechiffrageInterMillegrilleOwned, MessageMilleGrillesOwned};
 use millegrilles_cryptographie::x25519::{CleDerivee, CleSecreteX25519};
-use millegrilles_cryptographie::x509::EnveloppeCertificat;
+use millegrilles_cryptographie::x509::{EnveloppeCertificat, parse_encrypted_private_key};
 use mongodb::options::WriteModel;
 use millegrilles_cryptographie::openssl::pkey::{PKey, Private};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use multihash_codetable::Code;
 use crate::hachages::hacher_bytes_vu8;
@@ -257,6 +257,11 @@ pub struct BackupPreflightResult {
     // Number of transactions currently in the redo-log (not backed-up yet)
     pub redolog_count: usize,
     pub key: DecryptedKey,
+    /// V2 re-derivation material (D-020/D-022) — present when the domain backup
+    /// secret was *derived* from the system backup key. Stamped on every new
+    /// backup file header so the file can be recovered offline with the backup
+    /// private key. `None` for legacy domains (CA decryption path).
+    pub backup_derivation: Option<InfoDerivationBackup>,
     /// Suffix ot the Concatene file
     pub version: Option<String>,
     /// Flag that will make the process skip invalid transactions instead of raising an exception
@@ -281,6 +286,39 @@ impl BackupPreflightResult {
     }
 }
 
+/// System backup secret keys (X448 + ML-KEM) loaded from encrypted PKCS#8 PEMs.
+///
+/// Used in restore mode (D-022) to re-derive the domain backup secret offline.
+/// The re-derivation material comes from each backup file header
+/// (`backup_eph_pub` / `backup_pqc_enc`); the derived secret itself is never
+/// persisted.
+pub struct BackupPrivateKeys {
+    pub x448_priv: PKey<Private>,
+    pub mlkem_priv: PKey<Private>,
+}
+
+impl BackupPrivateKeys {
+    /// Load both PEM files (encrypted PKCS#8, password-protected).
+    pub fn from_pem_files(
+        x448_path: &Path,
+        mlkem_path: &Path,
+        x448_password: &str,
+        mlkem_password: &str,
+    ) -> Result<Self, CommonError> {
+        let x448_priv = parse_encrypted_private_key(x448_path, x448_password)?;
+        let mlkem_priv = parse_encrypted_private_key(mlkem_path, mlkem_password)?;
+        Ok(Self { x448_priv, mlkem_priv })
+    }
+
+    /// Identifier of the system backup key matching these private keys
+    /// (BLAKE2s-22 of the X448 public key). Cross-checked against the
+    /// `backup_key_id` of the V2 files being restored — fail closed (D-022).
+    pub fn key_id(&self) -> Result<String, CommonError> {
+        let pub_raw = self.x448_priv.raw_public_key()?;
+        Ok(calculer_backup_key_id(&pub_raw))
+    }
+}
+
 pub struct RestorePreflightResult<'a> {
     pub domain_name: String,
     pub idmg: String,
@@ -295,6 +333,10 @@ pub struct RestorePreflightResult<'a> {
     /// Used when resuming, this is the last processed transaction id in the tracking table
     pub last_processed_id: Option<String>,
     pub master_key: Option<&'a PKey<Private>>,
+    /// System backup secret keys for the offline re-derivation path (D-022).
+    /// When provided, V2 files (header carries `backup_key_id`) are restored
+    /// without needing the CA master key.
+    pub backup_keys: Option<&'a BackupPrivateKeys>,
 }
 
 impl<'a> RestorePreflightResult<'a> {
@@ -303,23 +345,21 @@ impl<'a> RestorePreflightResult<'a> {
 
         {
             let guard = self.keys.lock().unwrap();
-            match guard.get(&key_id.to_string()) {
-                Some(key) => {
-                    // Inject the nonce/format from the backup file into the key
-                    let mut value: CleDechiffrageX25519Impl = key.try_into()?;
-                    value.nonce = Some(archive_header.nonce.clone());
-                    value.format = archive_header.format.as_str().try_into()?;
-                    return Ok(value)
-                },
-                None => {
-                    if self.master_key.is_none() {
-                        return Err(CommonError::String(format!("Key id {} not found", key_id)));
-                    }
-                }
+            if let Some(key) = guard.get(&key_id.to_string()) {
+                // Inject the nonce/format from the backup file into the key
+                let mut value: CleDechiffrageX25519Impl = key.try_into()?;
+                value.nonce = Some(archive_header.nonce.clone());
+                value.format = archive_header.format.as_str().try_into()?;
+                return Ok(value)
             }
         }
 
-        // Key not cached, but we have a decryption key
+        // Key not cached: try the V2 backup-key re-derivation path first (D-022)
+        if let Some(result) = self.decrypt_key_backup(archive_header)? {
+            return Ok(result);
+        }
+
+        // Key not cached, but we have a decryption key (legacy CA path)
         match self.master_key.as_ref() {
             Some(master_key) => {
                 // Decrypt directly
@@ -352,6 +392,63 @@ impl<'a> RestorePreflightResult<'a> {
                 Err(CommonError::String(format!("Key id {} not found in cache", key_id)))
             }
         }
+    }
+
+    /// Offline re-derivation branch (D-022): for V2 files whose secret was
+    /// *derived* from the system backup key. Returns `Ok(None)` when the
+    /// backup keys were not provided or the file is legacy (CA path), so the
+    /// caller can fall through to the master-key decryption.
+    ///
+    /// Fail closed: when backup keys are provided and the file carries V2
+    /// derivation material, a `backup_key_id` mismatch or a missing/invalid
+    /// material is an error — never a silent fallback.
+    fn decrypt_key_backup(&self, archive_header: &HeaderFichierArchive)
+        -> Result<Option<CleDechiffrageX25519Impl>, CommonError>
+    {
+        let backup_keys = match self.backup_keys {
+            Some(keys) => keys,
+            None => return Ok(None),
+        };
+        let info: InfoDerivationBackup = match archive_header.info_derivation() {
+            Some(info) => info,
+            None => return Ok(None),
+        };
+
+        // Cross-check the file against the provided backup key
+        let expected_key_id = backup_keys.key_id()?;
+        if expected_key_id != info.backup_key_id {
+            return Err(CommonError::String(format!(
+                "backup_key_id du fichier ({}) ne correspond pas a la cle de backup fournie ({})",
+                info.backup_key_id, expected_key_id
+            )));
+        }
+
+        let secret: [u8; 32] = deduire_secret_backup_domaine(
+            &backup_keys.x448_priv,
+            backup_keys.mlkem_priv.as_ref(),
+            &info.eph_pub,
+            &info.pqc_enc,
+        )?;
+        let secret: CleSecreteX25519 = CleSecrete(secret);
+
+        // Rebuild DecryptedKey for the cache
+        let cached_key = DecryptedKey {
+            signature: None,
+            key: CleSecreteSerialisee::from_cle_secrete(secret.clone(), Some(archive_header.cle_id.as_str()), None, None::<&str>, None::<&str>)?,
+            secret: secret.clone(),
+        };
+        {
+            let mut guard = self.keys.lock().unwrap();
+            guard.insert(archive_header.cle_id.clone(), cached_key);
+        }
+
+        Ok(Some(CleDechiffrageX25519Impl {
+            cle_chiffree: "".to_string(),
+            cle_secrete: Some(secret),
+            format: archive_header.format.as_str().try_into()?,
+            nonce: Some(archive_header.nonce.as_str().into()),
+            verification: None,
+        }))
     }
 }
 

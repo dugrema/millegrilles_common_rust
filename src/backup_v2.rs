@@ -483,6 +483,71 @@ pub struct HeaderFichierArchive {
     /// Signature of timestamp and content_digest, check with pubkey
     #[serde(skip_serializing_if="Option::is_none")]
     pub signature: Option<String>,
+
+    // --- Champs optionnels V2 (D-020/D-022) ---------------------------------
+    // Presentes uniquement pour les fichiers dont le secret est *derive* de la
+    // cle de backup du systeme. Absents (None) pour les fichiers legacy, qui
+    // conservent le chemin `cle_dechiffrage` (materiel chiffre par le CA).
+    // `#[serde(default, skip_serializing_if)]` garantit la retro-compatibilite:
+    // les anciens fichiers se deserialisent toujours, les nouveaux portent ces
+    // champs. Aucune augmentation de version de fichier n'est necessaire.
+
+    /// Identifiant de la cle de backup du systeme utilisee pour deriver le
+    /// secret de ce domaine (BLAKE2s-22 de la cle publique X448).
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub backup_key_id: Option<String>,
+    /// Cle publique ephemere X448 (base64url, 56 octets) generee lors de la
+    /// derivation — materiel de re-derivation hors-ligne (D-022).
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub backup_eph_pub: Option<String>,
+    /// Chiffrement ML-KEM (base64url) — materiel de re-derivation hors-ligne.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub backup_pqc_enc: Option<String>,
+    /// Algorithme PQC de la cle de backup (e.g. `"mlkem-1024"`).
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub backup_pqc_algo: Option<String>,
+}
+
+impl HeaderFichierArchive {
+    /// Retourne les informations de derivation V2 si le fichier utilise le mode
+    /// backup derive (D-020). `None` pour les fichiers legacy (chemin CA).
+    ///
+    /// Les quatre champs V2 doivent etre presents pour que la re-derivation
+    /// hors-ligne soit possible (D-022).
+    pub fn info_derivation(&self) -> Option<InfoDerivationBackup> {
+        match (&self.backup_key_id, &self.backup_eph_pub, &self.backup_pqc_enc, &self.backup_pqc_algo) {
+            (Some(backup_key_id), Some(backup_eph_pub), Some(backup_pqc_enc), Some(backup_pqc_algo)) => {
+                Some(InfoDerivationBackup {
+                    backup_key_id: backup_key_id.clone(),
+                    cle_id: self.cle_id.clone(),
+                    eph_pub: backup_eph_pub.clone(),
+                    pqc_enc: backup_pqc_enc.clone(),
+                    pqc_algo: backup_pqc_algo.clone(),
+                })
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Informations de derivation du secret de backup d'un domaine (D-020/D-022).
+///
+/// Portees par l'en-tete des fichiers de backup V2 et persistees localement
+/// (fichier `derivation_backup.json`) par le producteur. Elles permettent,
+/// conjointement avec la cle privee de backup du systeme, de re-deriver le
+/// secret de backup hors-ligne (restauration après sinistre, D-022).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoDerivationBackup {
+    /// Identifiant de la cle de backup du systeme (BLAKE2s-22 de la cle X448).
+    pub backup_key_id: String,
+    /// Identifiant de la cle de backup du domaine (= `cle_id` du fichier).
+    pub cle_id: String,
+    /// Cle publique ephemere X448 (base64url, 56 octets).
+    pub eph_pub: String,
+    /// Chiffrement ML-KEM (base64url).
+    pub pqc_enc: String,
+    /// Algorithme PQC (e.g. `"mlkem-1024"`).
+    pub pqc_algo: String,
 }
 
 impl HeaderFichierArchive {
@@ -592,6 +657,10 @@ async fn preparer_fichier_chiffrage(
         content_digest: None,
         pubkey: None,
         signature: None,
+        backup_key_id: None,
+        backup_eph_pub: None,
+        backup_pqc_enc: None,
+        backup_pqc_algo: None,
     };
     let header_str = serde_json::to_string(&header)?;
     let header_size = header_str.len() as u16;

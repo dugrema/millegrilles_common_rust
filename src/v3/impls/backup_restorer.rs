@@ -7,7 +7,7 @@ use crate::v3::impls::asyncio_ciphers::AsyncDecryptionReaderMgs4;
 use crate::v3::impls::backup_encryption::load_backup_keys;
 use crate::v3::impls::backup_filehandling::load_backup_file_list;
 use crate::v3::impls::backup_producer::check_redo_log_size;
-use crate::v3::models::{RestorePreflightResult, RowTransactionTracking, TransactionOperationAggregator, TransactionProcessedRow};
+use crate::v3::models::{BackupPrivateKeys, RestorePreflightResult, RowTransactionTracking, TransactionOperationAggregator, TransactionProcessedRow};
 use crate::v3::{ConfigService, PkiService, TransactionService};
 use async_compression::tokio::bufread::DeflateDecoder;
 use bson::doc;
@@ -38,6 +38,7 @@ pub async fn restore_preflight_check<'a>(
     version: Option<&String>,
     resume: bool,
     master_key: Option<&'a PKey<Private>>,
+    backup_keys: Option<&'a BackupPrivateKeys>,
 ) -> Result<RestorePreflightResult<'a>, CommonError> {
     // Check how many transactions are in the redo-log (if incremental, we need at least 1)
     let path_backup_root = mongo.get_path_backup();
@@ -64,7 +65,30 @@ pub async fn restore_preflight_check<'a>(
     let waiting_transaction_count = check_redo_log_size(mongo, redolog_collection_name).await?;
 
     // Collect all keys
-    let keys_map = if master_key.is_none() {
+    let keys_map = if master_key.is_some() {
+        HashMap::new()  // Return empty map, decryption will occur on the spot ands keys will get cached
+    } else if backup_keys.is_some() {
+        // Backup keys provided (D-022): V2 files can be decrypted offline via
+        // re-derivation, so the online key fetch is best-effort. Legacy files
+        // still need either the online keys or the CA master key.
+        match load_backup_keys(outbound, &file_list).await {
+            Ok(keys) => {
+                let mut keys_map = HashMap::new();
+                for key in keys.into_iter() {
+                    let key_id = match key.key.cle_id.as_ref() {
+                        Some(key_id) => key_id,
+                        None => Err(CommonError::Str("No key_id/domain signature in key set"))?
+                    };
+                    keys_map.insert(key_id.to_string(), key);
+                }
+                keys_map
+            },
+            Err(e) => {
+                warn!("Online key fetch failed during restore with backup keys ({}); V2 files will be decrypted via offline re-derivation", e);
+                HashMap::new()
+            }
+        }
+    } else {
         let keys = load_backup_keys(outbound, &file_list).await?;
         let mut keys_map = HashMap::new();
         for key in keys.into_iter() {
@@ -75,8 +99,6 @@ pub async fn restore_preflight_check<'a>(
             keys_map.insert(key_id.to_string(), key);
         }
         keys_map
-    } else {
-        HashMap::new()  // Return empty map, decryption will occur on the spot ands keys will get cached
     };
 
     let last_processed_id = if resume {
@@ -106,6 +128,7 @@ pub async fn restore_preflight_check<'a>(
         keys: Mutex::new(keys_map),
         last_processed_id,
         master_key,
+        backup_keys,
     })
 }
 

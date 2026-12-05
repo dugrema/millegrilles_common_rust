@@ -4,7 +4,7 @@ use crate::error::Error as CommonError;
 use crate::generateur_messages::{RoutageMessageAction, RoutageMessageReponse};
 use crate::v3::impls::backup_restorer::RestorationState;
 use crate::v3::impls::rabbitmq_consumer::InboundMessage;
-use crate::v3::models::{BackupPreflightResult, DecryptedKey, FilehostClient, GeneratedSecretKey, TransactionOperationAggregator, TransactionWrapper, VerifiedResponseMessage};
+use crate::v3::models::{BackupPreflightResult, BackupPrivateKeys, DecryptedKey, FilehostClient, GeneratedSecretKey, TransactionOperationAggregator, TransactionWrapper, VerifiedResponseMessage};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use millegrilles_cryptographie::chiffrage_docs::EncryptedDocument;
@@ -115,6 +115,7 @@ pub trait BackupService: Send + Sync {
         disable_certificate_validation: bool,
         version: Option<String>,
         master_key: Option<&PKey<Private>>,
+        backup_keys: Option<&BackupPrivateKeys>,
     ) -> Result<RestorationState, CommonError>;
 }
 

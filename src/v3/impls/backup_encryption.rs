@@ -1,20 +1,52 @@
 use std::collections::HashSet;
-use tracing::{debug, warn};
-use crate::backup_v2::{CommandeEnregistrerCleidBackup, FichierArchiveBackup, ReponseCleIdBackup, RequeteCleIdBackup};
-use crate::constantes::{Securite, DOMAINE_TOPOLOGIE};
+use std::path::Path;
+use tracing::{debug, info, warn};
+use crate::backup_v2::{CommandeEnregistrerCleidBackup, FichierArchiveBackup, InfoDerivationBackup, ReponseCleIdBackup, RequeteCleIdBackup};
+use crate::constantes::{COMMANDE_AJOUTER_CLE_DOMAINES_V2, DOMAINE_NOM_MAITREDESCLES, DOMAINE_TOPOLOGIE, Securite};
+use crate::error::Error as CommonError;
 use crate::generateur_messages::RoutageMessageAction;
 use crate::messages_generiques::ReponseCommande;
-use crate::v3::ChiffrageService;
+use crate::v3::impls::backup_key::recuperer_cle_publique_backup;
+use crate::v3::models::{CommandeAjouterCleDomaineV2, DecryptedKey};
 use crate::v3::facades::message_outbound::MessageOutboundFacade;
-use crate::v3::models::DecryptedKey;
-use crate::error::Error as CommonError;
+use crate::v3::{ChiffrageService, ConfigService};
+use millegrilles_cryptographie::chiffrage::CleSecrete;
+use millegrilles_cryptographie::cle_entree;
+use millegrilles_cryptographie::chiffrage_cles::CleSecreteSerialisee;
+use millegrilles_cryptographie::ed25519_dalek::SigningKey;
+use millegrilles_cryptographie::openssl::pkey::{Id, PKey, Public};
+use millegrilles_cryptographie::x25519::CleSecreteX25519;
+use millegrilles_cryptographie::x509::AlgoCleX;
 
-/// Loads or generates a domain backup key
+/// Nom du fichier local persistant les materiel de re-derivation V2 (D-020/D-022).
+/// Le materiel n'est **pas secret** — il est de toute facon publie dans l'en-tete
+/// de chaque fichier de backup. Le secret derive, lui, n'est jamais persiste.
+pub const NOM_FICHIER_DERIVATION: &str = "derivation_backup.json";
+
+/// Loads or generates the domain backup key (D-020 two-layer model).
+///
+/// Returns the decryption key plus the V2 re-derivation material when the domain
+/// uses a **derived** backup secret (`Some(InfoDerivationBackup)`):
+///
+/// * **Online path** — a `cle_id` is registered in CoreTopologie and the key is
+///   retrievable from KeyMaster:
+///   * legacy key (CA-era, carries a `SignatureDomaines`) → returned as-is with
+///     `None` material (files keep the legacy CA decryption path);
+///   * V2 key (no signature) → the local `derivation_backup.json` material is
+///     loaded and cross-checked; **fail closed** if it is missing or mismatched
+///     (no silent degradation to online-only files).
+/// * **Derivation path** — no key registered or the online key is gone: a fresh
+///   secret is derived from the system backup key (X448 ECDH + ML-KEM
+///   encapsulation), mirrored to KeyMaster via `ajouterCleDomainesV2`
+///   (classical-only wrap), registered via `setCleidBackupDomaine` and the
+///   material is persisted locally.
 pub async fn get_domain_backup_key(
+    config: &dyn ConfigService,
     outbound: &MessageOutboundFacade,
     chiffrage: &dyn ChiffrageService,
     domain_name: &str,
-) -> Result<DecryptedKey, CommonError> {
+    domain_backup_path: &Path,
+) -> Result<(DecryptedKey, Option<InfoDerivationBackup>), CommonError> {
     debug!("get_domain_backup_key for domain {}", domain_name);
 
     // Request key information from CoreTopologie
@@ -26,25 +58,50 @@ pub async fn get_domain_backup_key(
     let key_request = RequeteCleIdBackup { domaine: domain_name.to_owned() };
     let response = outbound.send_request(routing, key_request).await?;
 
-    // Figure out if we get an existing key or generate a new one
+    // Figure out if we get an existing key or derive a new one
     let key_information: ReponseCleIdBackup = response.message.deserialize()?;
-    let backup_key = match key_information.cle_id {
-        Some(key_id) => {
-            match load_backup_key(outbound, domain_name, key_id.as_str()).await {
-                Ok(key) => key,
-                Err(e) => {
-                    warn!("Error loading domain {} backup key, generating a new one: {:?}", domain_name, e);
-                    generate_backup_key_for_domain(outbound, chiffrage, domain_name).await?
+    if let Some(cle_id) = key_information.cle_id.as_ref() {
+        match load_backup_key(outbound, domain_name, cle_id.as_str()).await {
+            Ok(key) => {
+                // Legacy CA-era key: carries a SignatureDomaines (CA-encrypted
+                // material in the header). No derivation material needed.
+                if key.signature.is_some() {
+                    debug!("Domain {} uses a legacy backup key ({})", domain_name, cle_id);
+                    return Ok((key, None));
                 }
-            }
-        },
-        None => {
-            warn!("Error requesting domain backup key, will generate a new one: {:?}", key_information.err);
-            generate_backup_key_for_domain(outbound, chiffrage, domain_name).await?
-        }
-    };
 
-    Ok(backup_key)
+                // V2 key: the secret was derived — the local material must exist
+                // so every new file can be stamped for offline recovery (D-022).
+                let materiel = charger_materiel_derivation(domain_backup_path)?;
+                match materiel {
+                    Some(info) if info.cle_id == *cle_id => {
+                        debug!("Domain {} V2 backup key loaded online ({})", domain_name, cle_id);
+                        return Ok((key, Some(info)));
+                    },
+                    Some(info) => {
+                        return Err(CommonError::String(format!(
+                            "Local backup derivation material (cle_id={}) does not match the registered key ({}) for domain {}",
+                            info.cle_id, cle_id, domain_name
+                        )));
+                    },
+                    None => {
+                        return Err(CommonError::String(format!(
+                            "Domain {} has a registered V2 backup key ({}) but no local derivation material ({}): \
+                             cannot stamp re-derivation material on new backup files (fail closed, D-022)",
+                            domain_name, cle_id, NOM_FICHIER_DERIVATION
+                        )));
+                    },
+                }
+            },
+            Err(e) => {
+                warn!("Error loading domain {} backup key {}, deriving a new one: {:?}", domain_name, cle_id, e);
+            }
+        }
+    } else {
+        warn!("No backup key registered for domain {}, deriving one: {:?}", domain_name, key_information.err);
+    }
+
+    derivar_cle_backup_domaine(config, outbound, chiffrage, domain_name, domain_backup_path).await
 }
 
 async fn load_backup_key(outbound: &MessageOutboundFacade, domain: &str, key_id: &str) -> Result<DecryptedKey, CommonError> {
@@ -74,17 +131,131 @@ pub async fn load_backup_keys(outbound: &MessageOutboundFacade, backup_files: &V
     }
 }
 
-async fn generate_backup_key_for_domain(
+/// Derivation path (D-020): derive a fresh domain backup secret from the system
+/// backup key, mirror it to KeyMaster, register the `cle_id` and persist the
+/// re-derivation material locally.
+async fn derivar_cle_backup_domaine(
+    config: &dyn ConfigService,
     outbound: &MessageOutboundFacade,
     chiffrage: &dyn ChiffrageService,
-    domain: &str
-) -> Result<DecryptedKey, CommonError> {
-    let new_key = chiffrage.generate_new_key(&vec![domain.to_string()]).await?;
+    domain_name: &str,
+    domain_backup_path: &Path,
+) -> Result<(DecryptedKey, Option<InfoDerivationBackup>), CommonError> {
+    // 1. Fetch the active system backup public key (fail closed, D-021)
+    let backup_pub = recuperer_cle_publique_backup(outbound).await?;
+    let backup_x_pub = PKey::public_key_from_raw_bytes(&backup_pub.pub_key_classical_raw, Id::X448)
+        .map_err(|e| CommonError::String(format!("Cle publique X448 de backup invalide: {:?}", e)))?;
 
-    // Save the new backup key immediately
-    outbound.save_keys(&vec![&new_key], None).await?;
+    // 2. Derive the domain backup secret (X448 ECDH + ML-KEM encapsulation, §11.3)
+    let derivation = cle_entree::derivar_secret_backup_domaine(
+        &backup_x_pub,
+        &backup_pub.pub_key_pq_raw,
+        &backup_pub.algo_pq,
+    )?;
 
-    // Send the key id to CoreTopologie for usage in this domain
+    // 3. Mirror the derived secret to KeyMaster (classical-only V2 entry).
+    // The V2 keyId doubles as the domain cle_id (§4.5).
+    let command = chiffrer_entree_pour_keymaster(chiffrage, config, domain_name, &derivation.secret)?;
+    let cle_id = command.key_id.clone();
+    let routing = RoutageMessageAction::builder(
+        DOMAINE_NOM_MAITREDESCLES,
+        COMMANDE_AJOUTER_CLE_DOMAINES_V2,
+        vec![Securite::L1Public],
+    ).build();
+    match outbound.send_command(routing, command).await? {
+        Some(response) => {
+            let command_response: ReponseCommande = response.message.deserialize()?;
+            if Some(true) != command_response.ok {
+                return Err(CommonError::String(format!("Error mirroring backup key to KeyMaster: {:?}", command_response.err)))
+            }
+        },
+        None => {
+            return Err(CommonError::Str("No response when mirroring backup key to KeyMaster"))
+        }
+    };
+    debug!("Derived backup secret mirrored to KeyMaster as {}", cle_id);
+
+    // 4. Register the cle_id for this domain in CoreTopologie
+    let materiel = InfoDerivationBackup {
+        backup_key_id: backup_pub.backup_key_id.clone(),
+        cle_id: cle_id.clone(),
+        eph_pub: derivation.eph_pub.clone(),
+        pqc_enc: derivation.enc.clone(),
+        pqc_algo: derivation.pqc_algo.clone(),
+    };
+    enregistrer_cleid_backup_domaine(outbound, domain_name, Some(cle_id.as_str())).await?;
+
+    // 5. Persist the re-derivation material locally (not secret)
+    sauvegarder_materiel_derivation(domain_backup_path, &materiel)?;
+    info!("Domain {} backup secret derived from system backup key {} (cle_id {})", domain_name, materiel.backup_key_id, cle_id);
+
+    // 6. Build the DecryptedKey — the derived secret feeds the MGS4 streaming cipher directly
+    let secret: CleSecreteX25519 = CleSecrete(derivation.secret);
+    let key = DecryptedKey {
+        signature: None,
+        key: CleSecreteSerialisee::from_cle_secrete(secret.clone(), Some(cle_id.as_str()), None, None::<&str>, None::<&str>)?,
+        secret,
+    };
+
+    Ok((key, Some(materiel)))
+}
+
+/// Build the KeyMaster-facing V2 key entry wrapping the derived backup secret.
+/// Classical-only (KeyMaster has no ML-KEM private key configured), signed with
+/// the domain's Ed25519 key so the keyId verifies against the sender certificate.
+fn chiffrer_entree_pour_keymaster(
+    chiffrage: &dyn ChiffrageService,
+    config: &dyn ConfigService,
+    domain_name: &str,
+    cle_secrete: &[u8; 32],
+) -> Result<CommandeAjouterCleDomaineV2, CommonError> {
+    let certificate = config.get_configuration_pki().get_enveloppe_privee();
+    let signing_key: SigningKey = (&*certificate).try_into()?;
+
+    // Pick KeyMaster's X25519 encryption key from the registered public keys.
+    // (The KeyMaster service registers its own certificate as encryption key.)
+    let mut keymaster_x_pub: Option<PKey<Public>> = None;
+    for certificat in chiffrage.get_encryption_publickeys() {
+        if let Some(x_key) = certificat.get_x_key()? {
+            if x_key.algo == AlgoCleX::X25519 {
+                let pub_key = PKey::public_key_from_raw_bytes(&x_key.bytes, Id::X25519)
+                    .map_err(|e| CommonError::String(format!("Cle X25519 KeyMaster invalide: {:?}", e)))?;
+                keymaster_x_pub = Some(pub_key);
+                break
+            }
+        }
+    }
+    let keymaster_x_pub = match keymaster_x_pub {
+        Some(key) => key,
+        None => return Err(CommonError::Str("Aucune cle de chiffrement X25519 KeyMaster disponible")),
+    };
+
+    let entree = cle_entree::chiffrer_cle_secrete_v2(
+        cle_secrete,
+        &keymaster_x_pub,
+        &signing_key,
+        &vec![domain_name.to_string()],
+    )?;
+
+    Ok(CommandeAjouterCleDomaineV2 {
+        version: entree.version,
+        key_id: entree.keyId,
+        domaines: entree.domaines,
+        eph_pub: entree.ephPub,
+        eph_algo: entree.ephAlgo,
+        nonce: entree.nonce,
+        ct: entree.ct,
+        pqc_pub: entree.pqcPub,
+        pqc_algo: entree.pqcAlgo,
+    })
+}
+
+/// Register (or reset) the domain backup `cle_id` in CoreTopologie.
+async fn enregistrer_cleid_backup_domaine(
+    outbound: &MessageOutboundFacade,
+    domain: &str,
+    cle_id: Option<&str>,
+) -> Result<(), CommonError> {
     let routing = RoutageMessageAction::builder(
         DOMAINE_TOPOLOGIE,
         "setCleidBackupDomaine",
@@ -92,7 +263,7 @@ async fn generate_backup_key_for_domain(
     ).build();
     let command = CommandeEnregistrerCleidBackup {
         domaine: domain.to_string(),
-        cle_id: Some(new_key.key_id.clone()),
+        cle_id: cle_id.map(|inner| inner.to_string()),
         reset: None,
     };
     match outbound.send_command(routing, command).await? {
@@ -101,11 +272,32 @@ async fn generate_backup_key_for_domain(
             if Some(true) != command_response.ok {
                 return Err(CommonError::String(format!("Error when saving new key_id for domain: {:?}", command_response.err)))
             }
+            Ok(())
         },
         None => {
-            return Err(CommonError::Str("No response provided when setting new key_id for domain backup"))
+            Err(CommonError::Str("No response provided when setting new key_id for domain backup"))
         }
-    };
+    }
+}
 
-    Ok(new_key.try_into()?)
+/// Load the local V2 derivation material, if present.
+pub fn charger_materiel_derivation(domain_backup_path: &Path) -> Result<Option<InfoDerivationBackup>, CommonError> {
+    let path = domain_backup_path.join(NOM_FICHIER_DERIVATION);
+    if ! path.exists() {
+        return Ok(None)
+    }
+    let contenu = std::fs::read_to_string(&path)?;
+    let info: InfoDerivationBackup = serde_json::from_str(&contenu)?;
+    debug!("Charged V2 derivation material from {:?} (cle_id {})", path, info.cle_id);
+    Ok(Some(info))
+}
+
+/// Persist the local V2 derivation material. The material is not secret (it is
+/// published in every backup file header); the derived secret is never written.
+pub fn sauvegarder_materiel_derivation(domain_backup_path: &Path, info: &InfoDerivationBackup) -> Result<(), CommonError> {
+    let path = domain_backup_path.join(NOM_FICHIER_DERIVATION);
+    let contenu = serde_json::to_string_pretty(info)?;
+    std::fs::write(&path, contenu)?;
+    debug!("Saved V2 derivation material to {:?}", path);
+    Ok(())
 }

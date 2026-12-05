@@ -113,6 +113,8 @@ async fn process_sort_backup_file(
     let mut work_file = tokio::io::BufWriter::new(File::create(&workfile_path).await?);
 
     // Write header first (spacing, it will be overwritten at the end
+    // Preserve the source file's V2 re-derivation material, if any (D-022)
+    let backup_info = archive_info.header.info_derivation();
     let (_backup_header, _header_size) = write_new_header(
         &mut work_file,
         &archive_type,
@@ -121,6 +123,7 @@ async fn process_sort_backup_file(
         &archive_info.header.cle_id,
         &archive_info.header.cle_dechiffrage,
         signing_key.enveloppe_pub.as_ref(),
+        backup_info.as_ref(),
     ).await?;
     eprintln!("Header written, creating pipeline");
 

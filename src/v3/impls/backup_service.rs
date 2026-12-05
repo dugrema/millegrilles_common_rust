@@ -7,7 +7,7 @@ use crate::v3::impls::backup_filehandling::{create_lockfile, produce_final_file,
 use crate::v3::impls::backup_producer::{preflight_check, produce_concatenated_backup_file, produce_incremental_backup_file};
 use crate::v3::impls::backup_restorer::{RestorationState, process_transactions_from_backup, restore_preflight_check, truncate_data_tables};
 use crate::v3::impls::backup_transfer::transfer_backup_files_to_filehost;
-use crate::v3::models::{BackupPreflightResult, PreflightError};
+use crate::v3::models::{BackupPreflightResult, BackupPrivateKeys, PreflightError};
 use crate::v3::{BackupService, ChiffrageService, ConfigService, FilehostService, PkiService, PresenceService, TransactionService};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -200,6 +200,7 @@ impl DomainBackupServiceImpl {
         disable_certificate_validation: bool,
         version: Option<String>,
         master_key: Option<&PKey<Private>>,
+        backup_keys: Option<&BackupPrivateKeys>,
     ) -> Result<RestorationState, CommonError> {
 
         let preflight = restore_preflight_check(
@@ -212,6 +213,7 @@ impl DomainBackupServiceImpl {
             version.as_ref(),
             resume,
             master_key,
+            backup_keys,
         ).await?;
 
         if preflight.last_processed_id.is_none() {
@@ -284,6 +286,7 @@ impl BackupService for DomainBackupServiceImpl {
         disable_certificate_validation: bool,
         version: Option<String>,
         master_key: Option<&PKey<Private>>,
+        backup_keys: Option<&BackupPrivateKeys>,
     ) -> Result<RestorationState, CommonError> {
         let backup_path = self.mongo.get_path_backup().as_path();
         let domain_backup_path = backup_path.join(domain_name);
@@ -299,6 +302,7 @@ impl BackupService for DomainBackupServiceImpl {
             disable_certificate_validation,
             version,
             master_key,
+            backup_keys,
         ).await;
 
         // Unlock backup folder

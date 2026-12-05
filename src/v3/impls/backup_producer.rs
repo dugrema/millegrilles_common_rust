@@ -1,4 +1,4 @@
-use crate::backup_v2::{FichierArchiveBackup, HeaderFichierArchive, TypeArchive};
+use crate::backup_v2::{FichierArchiveBackup, HeaderFichierArchive, InfoDerivationBackup, TypeArchive};
 use crate::constantes::{Securite, COMMANDE_SAUVEGARDER_CERTIFICAT, DOMAINE_PKI, ENV_DROP_INVALID_TRANSACTIONS};
 use crate::error::{Error as CommonError, Error};
 use crate::generateur_messages::RoutageMessageAction;
@@ -96,8 +96,15 @@ pub async fn preflight_check(
         return Err(PreflightError::NothingToDo);
     }
 
-    // Get encryption key for this domain
-    let decryption_key = get_domain_backup_key(outbound, chiffrage, domain_name).await?;
+    // Get encryption key for this domain (loads online key, derives a new one
+    // from the system backup key when needed — D-020)
+    let (decryption_key, backup_derivation) = get_domain_backup_key(
+        config,
+        outbound,
+        chiffrage,
+        domain_name,
+        domain_backup_path.as_path(),
+    ).await?;
 
     let danger_drop_invalid_transactions = match std::env::var(ENV_DROP_INVALID_TRANSACTIONS) {
         Ok(val) => val.as_str() == "1",
@@ -112,6 +119,7 @@ pub async fn preflight_check(
         files: existing_files,
         redolog_count: waiting_transaction_count as usize,
         key: decryption_key,
+        backup_derivation,
         version,
         danger_drop_invalid_transactions,
     })
@@ -188,11 +196,28 @@ async fn process_incremental_file_operations(
     let mut work_file = tokio::io::BufWriter::new(File::create(&incremental_workfile_path).await?);
 
     // Write the backup header to the file before starting the stream
-    let (key_id, signature) = match (&domain_info.key.key.cle_id, &domain_info.key.signature) {
-        (Some(key_id), Some(signature)) => (key_id.as_str(),signature),
-        _ => return Err(CommonError::Str("No key_id/domain signature in key set")),
+    let key_id = match &domain_info.key.key.cle_id {
+        Some(key_id) => key_id.as_str(),
+        None => return Err(CommonError::Str("No key_id in key set")),
     };
     let signing_key = config.get_configuration_pki().get_enveloppe_privee();
+
+    // V2 files (derived secret): cle_dechiffrage is a NonSigne placeholder
+    // referencing the cle_id — the re-derivation material is stamped from
+    // domain_info.backup_derivation (D-022). Legacy files keep the CA
+    // SignatureDomaines (CA-encrypted material).
+    let key_signature = match &domain_info.key.signature {
+        Some(signature) => signature.clone(),
+        None => {
+            if domain_info.backup_derivation.is_none() {
+                return Err(CommonError::Str("No key_id/domain signature in key set"));
+            }
+            SignatureDomaines::non_signe(
+                &vec![domain_info.domain_name.clone()],
+                key_id,
+            )?
+        },
+    };
 
     let (mut backup_header, header_size) = write_new_header(
         &mut work_file,
@@ -200,8 +225,9 @@ async fn process_incremental_file_operations(
         domain_info.idmg.as_str(),
         domain_info.domain_name.as_str(),
         key_id,
-        signature,
+        &key_signature,
         signing_key.enveloppe_pub.as_ref(),
+        domain_info.backup_derivation.as_ref(),
     ).await?;
 
     // Create streaming "compression -> encryption -> file writing" pipeline for backup file
@@ -436,19 +462,35 @@ async fn process_concatenated_file_operations(
     debug!("Prepare work file: {:?}", workfile_path);
     let mut work_file = tokio::io::BufWriter::new(File::create(&workfile_path).await?);
 
-    let (key_id, signature) = match (&domain_info.key.key.cle_id, &domain_info.key.signature) {
-        (Some(key_id), Some(signature)) => (key_id.as_str(),signature),
-        _ => return Err(CommonError::Str("No key_id/domain signature in key set")),
+    let key_id = match &domain_info.key.key.cle_id {
+        Some(key_id) => key_id.as_str(),
+        None => return Err(CommonError::Str("No key_id in key set")),
     };
     let signing_key = config.get_configuration_pki().get_enveloppe_privee();
+
+    // V2/legacy split — see process_incremental_file_operations
+    let key_signature = match &domain_info.key.signature {
+        Some(signature) => signature.clone(),
+        None => {
+            if domain_info.backup_derivation.is_none() {
+                return Err(CommonError::Str("No key_id/domain signature in key set"));
+            }
+            SignatureDomaines::non_signe(
+                &vec![domain_info.domain_name.clone()],
+                key_id,
+            )?
+        },
+    };
+
     let (mut backup_header, _header_size) = write_new_header(
         &mut work_file,
         &TypeArchive::Concatene,
         domain_info.idmg.as_str(),
         domain_info.domain_name.as_str(),
         key_id,
-        signature,
+        &key_signature,
         signing_key.enveloppe_pub.as_ref(),
+        domain_info.backup_derivation.as_ref(),
     ).await?;
     debug!("Header written, creating pipeline");
 
@@ -721,6 +763,11 @@ const SIGNATURE_PLACEHOLDER: &str = "DUMMY SIGNATURE - 720ee1bb68b65408356cec3b2
 
 /// Generates and writes a new header. All fields are "maximized" to make space in the file.
 /// This writes all file headers (version, length of header, header itself)
+///
+/// `backup_info`: V2 re-derivation material (D-020/D-022). When present, the
+/// optional V2 fields (`backup_key_id`, `backup_eph_pub`, `backup_pqc_enc`,
+/// `backup_pqc_algo`) are stamped so the file can be recovered offline with the
+/// system backup private key. `None` for legacy files (CA decryption path).
 pub async fn write_new_header<W>(
     writer: &mut W,
     archive_type: &TypeArchive,
@@ -729,6 +776,7 @@ pub async fn write_new_header<W>(
     key_id: &str,
     key_signature: &SignatureDomaines,
     certificate: &EnveloppeCertificat,
+    backup_info: Option<&InfoDerivationBackup>,
 ) -> Result<(HeaderFichierArchive, u16), CommonError> where W: AsyncWrite + Unpin {
     static FILE_VERSION: u16 = 1;
     let header = HeaderFichierArchive {
@@ -747,6 +795,10 @@ pub async fn write_new_header<W>(
         content_digest: Some(DIGEST_PLACEHOLDER.to_string()),
         pubkey: Some(certificate.fingerprint()?),
         signature: Some(SIGNATURE_PLACEHOLDER.to_string()),
+        backup_key_id: backup_info.map(|info| info.backup_key_id.clone()),
+        backup_eph_pub: backup_info.map(|info| info.eph_pub.clone()),
+        backup_pqc_enc: backup_info.map(|info| info.pqc_enc.clone()),
+        backup_pqc_algo: backup_info.map(|info| info.pqc_algo.clone()),
     };
     let header_str = serde_json::to_string(&header)?;
     let header_size = header_str.len() as u16;

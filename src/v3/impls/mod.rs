@@ -13,6 +13,7 @@ pub mod backup_service;
 pub mod backup_producer;
 pub mod backup_restorer;
 pub mod backup_encryption;
+pub mod backup_key;
 pub mod asyncio_ciphers;
 pub mod backup_transfer;
 pub mod backup_tools;
