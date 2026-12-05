@@ -1,6 +1,6 @@
 [package]
 name = "millegrilles_common_rust"
-version = "2026.8.15"
+version = "2026.8.16"
 edition = "2024"
 
 [dependencies]
@@ -8,9 +8,9 @@ edition = "2024"
 # Cryptography module
 # millegrilles_cryptographie = { git = "https://git.maple.maceroc.com/millegrilles_cryptographie.git", tag = "2026.7-release", features = ["chiffrage"] }
 # millegrilles_cryptographie = { git = "https://git.maple.maceroc.com/millegrilles_cryptographie.git", branch = "master", features = ["chiffrage"] }
+millegrilles_cryptographie = { git = "https://git.maple.maceroc.com/millegrilles_cryptographie.git", branch = "x25519_refact2026", features = ["chiffrage"] }
 # Local dev (cle_entree / kem / x509 X-Key extensions, branch x25519_refact2026)
-millegrilles_cryptographie = { path = "/home/mathieu/RustroverProjects/millegrilles_cryptographie", features = ["chiffrage"] }
-# millegrilles_cryptographie = { git = "https://git.maple.maceroc.com/millegrilles_cryptographie.git", branch = "x25519_refact2026", features = ["chiffrage"] }
+# millegrilles_cryptographie = { path = "/home/mathieu/RustroverProjects/millegrilles_cryptographie", features = ["chiffrage"] }
 
 # Asynchronous utilities
 # async-std = "1.12"
