@@ -493,37 +493,45 @@ pub struct HeaderFichierArchive {
     // champs. Aucune augmentation de version de fichier n'est necessaire.
 
     /// Identifiant de la cle de backup du systeme utilisee pour deriver le
-    /// secret de ce domaine (BLAKE2s-22 de la cle publique X448).
+    /// secret de ce domaine (BLAKE2s-22 de la cle publique classique).
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub backup_key_id: Option<String>,
-    /// Cle publique ephemere X448 (base64url, 56 octets) generee lors de la
-    /// derivation — materiel de re-derivation hors-ligne (D-022).
+    /// Cle publique ephemere classique generee lors de la derivation
+    /// (base64url) — materiel de re-derivation hors-ligne (D-022).
     #[serde(default, skip_serializing_if="Option::is_none")]
-    pub backup_eph_pub: Option<String>,
-    /// Chiffrement ML-KEM (base64url) — materiel de re-derivation hors-ligne.
+    pub backup_enc_pub: Option<String>,
+    /// Algorithme classique de la cle ephemere de backup (e.g. `"x448"`).
+    /// Toujours present sur les nouveaux fichiers V2: la re-derivation
+    /// selectionne la courbe a partir de ce champ, jamais d'une valeur
+    /// codnee en dur.
     #[serde(default, skip_serializing_if="Option::is_none")]
-    pub backup_pqc_enc: Option<String>,
+    pub backup_enc_algo: Option<String>,
+    /// Chiffrement PQC (base64url) — materiel de re-derivation hors-ligne.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub backup_pqc_enc_pub: Option<String>,
     /// Algorithme PQC de la cle de backup (e.g. `"mlkem-1024"`).
     #[serde(default, skip_serializing_if="Option::is_none")]
-    pub backup_pqc_algo: Option<String>,
+    pub backup_pqc_enc_algo: Option<String>,
 }
 
 impl HeaderFichierArchive {
     /// Retourne les informations de derivation V2 si le fichier utilise le mode
     /// backup derive (D-020). `None` pour les fichiers legacy (chemin CA).
     ///
-    /// Les quatre champs V2 doivent etre presents pour que la re-derivation
-    /// hors-ligne soit possible (D-022).
+    /// Les cinq champs V2 doivent etre presents pour que la re-derivation
+    /// hors-ligne soit possible (D-022). L'algorithme classique est lu depuis
+    /// l'en-tete (`backup_enc_algo`), jamais deduit ni code en dur: un fichier
+    /// legacy sans ce champ est traite comme legacy.
     pub fn info_derivation(&self) -> Option<InfoDerivationBackup> {
-        match (&self.backup_key_id, &self.backup_eph_pub, &self.backup_pqc_enc, &self.backup_pqc_algo) {
-            (Some(backup_key_id), Some(backup_eph_pub), Some(backup_pqc_enc), Some(backup_pqc_algo)) => {
+        match (&self.backup_key_id, &self.backup_enc_pub, &self.backup_enc_algo, &self.backup_pqc_enc_pub, &self.backup_pqc_enc_algo) {
+            (Some(backup_key_id), Some(backup_enc_pub), Some(backup_enc_algo), Some(backup_pqc_enc_pub), Some(backup_pqc_enc_algo)) => {
                 Some(InfoDerivationBackup {
                     backup_key_id: backup_key_id.clone(),
                     cle_id: self.cle_id.clone(),
-                    enc_pub: backup_eph_pub.clone(),
-                    enc_algo: "x448".to_string(),
-                    pqc_enc_pub: backup_pqc_enc.clone(),
-                    pqc_enc_algo: backup_pqc_algo.clone(),
+                    enc_pub: backup_enc_pub.clone(),
+                    enc_algo: backup_enc_algo.clone(),
+                    pqc_enc_pub: backup_pqc_enc_pub.clone(),
+                    pqc_enc_algo: backup_pqc_enc_algo.clone(),
                 })
             },
             _ => None,
@@ -539,15 +547,17 @@ impl HeaderFichierArchive {
 /// secret de backup hors-ligne (restauration après sinistre, D-022).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InfoDerivationBackup {
-    /// Identifiant de la cle de backup du systeme (BLAKE2s-22 de la cle X448).
+    /// Identifiant de la cle de backup du systeme (BLAKE2s-22 de la cle classique).
     pub backup_key_id: String,
     /// Identifiant de la cle de backup du domaine (= `cle_id` du fichier).
     pub cle_id: String,
-    /// Cle publique ephemere X448 (base64url, 56 octets).
+    /// Cle publique ephemere classique (base64url).
     pub enc_pub: String,
-    /// Algorithme classique (e.g. "x448").
+    /// Algorithme classique (e.g. "x448"). Toujours renseigné sur les nouveaux
+    /// fichiers V2 — source: `ClePubliqueBackup.algo_classical` (jamais code en
+    /// dur), pour faciliter la migration vers un nouvel algorithme classique.
     pub enc_algo: String,
-    /// Chiffrement ML-KEM (base64url).
+    /// Chiffrement PQC (base64url).
     pub pqc_enc_pub: String,
     /// Algorithme PQC (e.g. `"mlkem-1024"`).
     pub pqc_enc_algo: String,
@@ -661,9 +671,10 @@ async fn preparer_fichier_chiffrage(
         pubkey: None,
         signature: None,
         backup_key_id: None,
-        backup_eph_pub: None,
-        backup_pqc_enc: None,
-        backup_pqc_algo: None,
+        backup_enc_pub: None,
+        backup_enc_algo: None,
+        backup_pqc_enc_pub: None,
+        backup_pqc_enc_algo: None,
     };
     let header_str = serde_json::to_string(&header)?;
     let header_size = header_str.len() as u16;

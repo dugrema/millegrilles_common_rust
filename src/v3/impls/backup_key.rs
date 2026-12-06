@@ -26,8 +26,10 @@ pub struct ClePubliqueBackup {
     /// `backupKeyId` — recomputed locally with `calculer_backup_key_id` and
     /// cross-checked against the value reported by CoreTopologie.
     pub backup_key_id: String,
-    /// `"x448"` (§11.4). Validated at fetch time; kept for callers/logging.
-    #[allow(dead_code)]
+    /// `"x448"` (§11.4). Validated fail-closed at fetch time; propagated to the
+    /// derivation material (`InfoDerivationBackup.enc_algo`) and the backup file
+    /// header so the classical algorithm is never hard-coded downstream — a
+    /// migration to a new classical algorithm only updates the §11.4 gate here.
     pub algo_classical: String,
     /// `"mlkem-1024"` etc. (§11.4).
     pub algo_pq: String,

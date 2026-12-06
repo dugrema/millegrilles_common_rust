@@ -765,9 +765,11 @@ const SIGNATURE_PLACEHOLDER: &str = "DUMMY SIGNATURE - 720ee1bb68b65408356cec3b2
 /// This writes all file headers (version, length of header, header itself)
 ///
 /// `backup_info`: V2 re-derivation material (D-020/D-022). When present, the
-/// optional V2 fields (`backup_key_id`, `backup_eph_pub`, `backup_pqc_enc`,
-/// `backup_pqc_algo`) are stamped so the file can be recovered offline with the
-/// system backup private key. `None` for legacy files (CA decryption path).
+/// optional V2 fields (`backup_key_id`, `backup_enc_pub`, `backup_enc_algo`,
+/// `backup_pqc_enc_pub`, `backup_pqc_enc_algo`) are stamped so the file can be
+/// recovered offline with the system backup private key. `backup_enc_algo` is
+/// always stamped when `backup_info` is present (new V2 files must always
+/// carry the classical algorithm). `None` for legacy files (CA decryption path).
 pub async fn write_new_header<W>(
     writer: &mut W,
     archive_type: &TypeArchive,
@@ -796,9 +798,10 @@ pub async fn write_new_header<W>(
         pubkey: Some(certificate.fingerprint()?),
         signature: Some(SIGNATURE_PLACEHOLDER.to_string()),
         backup_key_id: backup_info.map(|info| info.backup_key_id.clone()),
-        backup_eph_pub: backup_info.map(|info| info.enc_pub.clone()),
-        backup_pqc_enc: backup_info.map(|info| info.pqc_enc_pub.clone()),
-        backup_pqc_algo: backup_info.map(|info| info.pqc_enc_algo.clone()),
+        backup_enc_pub: backup_info.map(|info| info.enc_pub.clone()),
+        backup_enc_algo: backup_info.map(|info| info.enc_algo.clone()),
+        backup_pqc_enc_pub: backup_info.map(|info| info.pqc_enc_pub.clone()),
+        backup_pqc_enc_algo: backup_info.map(|info| info.pqc_enc_algo.clone()),
     };
     let header_str = serde_json::to_string(&header)?;
     let header_size = header_str.len() as u16;

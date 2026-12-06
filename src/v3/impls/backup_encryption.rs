@@ -143,6 +143,10 @@ async fn derivar_cle_backup_domaine(
 ) -> Result<(DecryptedKey, Option<InfoDerivationBackup>), CommonError> {
     // 1. Fetch the active system backup public key (fail closed, D-021)
     let backup_pub = recuperer_cle_publique_backup(outbound).await?;
+    // Id::X448 is the §11.4 policy gate: `recuperer_cle_publique_backup` has
+    // already validated fail-closed that `algo_classical == "x448"`. The algo
+    // *value* propagated to the derivation material comes from the response
+    // (`backup_pub.algo_classical`), never hard-coded.
     let backup_x_pub = PKey::public_key_from_raw_bytes(&backup_pub.pub_key_classical_raw, Id::X448)
         .map_err(|e| CommonError::String(format!("Cle publique X448 de backup invalide: {:?}", e)))?;
 
@@ -179,10 +183,10 @@ async fn derivar_cle_backup_domaine(
     let materiel = InfoDerivationBackup {
         backup_key_id: backup_pub.backup_key_id.clone(),
         cle_id: cle_id.clone(),
-        enc_pub: derivation.eph_pub.clone(),
-        enc_algo: "x448".to_string(),
-        pqc_enc_pub: derivation.enc.clone(),
-        pqc_enc_algo: derivation.pqc_algo.clone(),
+        enc_pub: derivation.enc_pub.clone(),
+        enc_algo: backup_pub.algo_classical.clone(),
+        pqc_enc_pub: derivation.pqc_enc_pub.clone(),
+        pqc_enc_algo: derivation.pqc_enc_algo.clone(),
     };
     enregistrer_cleid_backup_domaine(outbound, domain_name, Some(cle_id.as_str())).await?;
 

@@ -290,8 +290,8 @@ impl BackupPreflightResult {
 ///
 /// Used in restore mode (D-022) to re-derive the domain backup secret offline.
 /// The re-derivation material comes from each backup file header
-/// (`backup_eph_pub` / `backup_pqc_enc`); the derived secret itself is never
-/// persisted.
+/// (`backup_enc_pub` / `backup_pqc_enc_pub`, with `backup_enc_algo` selecting
+/// the classical algorithm); the derived secret itself is never persisted.
 pub struct BackupPrivateKeys {
     pub x448_priv: PKey<Private>,
     pub mlkem_priv: PKey<Private>,
@@ -669,7 +669,7 @@ pub struct CommandeAjouterCleDomaineV2 {
     #[serde(default = "version_cle_entree_defaut")]
     pub version: u8,
 
-    /// `base64url(Ed25519 sign(blake2s-256("mg-key-" || json(domaines) || ephPub)))`
+    /// `base64url(Ed25519 sign(blake2s-256("mg-key-" || json(domaines) || encPub)))`
     /// — 86 chars, also the key identifier (§4.4, §4.5).
     pub key_id: String,
 
