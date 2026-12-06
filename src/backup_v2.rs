@@ -520,9 +520,10 @@ impl HeaderFichierArchive {
                 Some(InfoDerivationBackup {
                     backup_key_id: backup_key_id.clone(),
                     cle_id: self.cle_id.clone(),
-                    eph_pub: backup_eph_pub.clone(),
-                    pqc_enc: backup_pqc_enc.clone(),
-                    pqc_algo: backup_pqc_algo.clone(),
+                    enc_pub: backup_eph_pub.clone(),
+                    enc_algo: "x448".to_string(),
+                    pqc_enc_pub: backup_pqc_enc.clone(),
+                    pqc_enc_algo: backup_pqc_algo.clone(),
                 })
             },
             _ => None,
@@ -543,11 +544,13 @@ pub struct InfoDerivationBackup {
     /// Identifiant de la cle de backup du domaine (= `cle_id` du fichier).
     pub cle_id: String,
     /// Cle publique ephemere X448 (base64url, 56 octets).
-    pub eph_pub: String,
+    pub enc_pub: String,
+    /// Algorithme classique (e.g. "x448").
+    pub enc_algo: String,
     /// Chiffrement ML-KEM (base64url).
-    pub pqc_enc: String,
+    pub pqc_enc_pub: String,
     /// Algorithme PQC (e.g. `"mlkem-1024"`).
-    pub pqc_algo: String,
+    pub pqc_enc_algo: String,
 }
 
 impl HeaderFichierArchive {

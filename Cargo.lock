@@ -2620,7 +2620,6 @@ dependencies = [
 [[package]]
 name = "millegrilles_cryptographie"
 version = "2026.8.1"
-source = "git+https://git.maple.maceroc.com/millegrilles_cryptographie.git?branch=x25519_refact2026#eae45c39e2a413ef884f9203c7c15d5798184573"
 dependencies = [
  "base64 0.23.1",
  "blake2",

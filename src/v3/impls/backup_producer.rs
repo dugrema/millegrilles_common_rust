@@ -796,9 +796,9 @@ pub async fn write_new_header<W>(
         pubkey: Some(certificate.fingerprint()?),
         signature: Some(SIGNATURE_PLACEHOLDER.to_string()),
         backup_key_id: backup_info.map(|info| info.backup_key_id.clone()),
-        backup_eph_pub: backup_info.map(|info| info.eph_pub.clone()),
-        backup_pqc_enc: backup_info.map(|info| info.pqc_enc.clone()),
-        backup_pqc_algo: backup_info.map(|info| info.pqc_algo.clone()),
+        backup_eph_pub: backup_info.map(|info| info.enc_pub.clone()),
+        backup_pqc_enc: backup_info.map(|info| info.pqc_enc_pub.clone()),
+        backup_pqc_algo: backup_info.map(|info| info.pqc_enc_algo.clone()),
     };
     let header_str = serde_json::to_string(&header)?;
     let header_size = header_str.len() as u16;

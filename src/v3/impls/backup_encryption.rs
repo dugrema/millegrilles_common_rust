@@ -179,9 +179,10 @@ async fn derivar_cle_backup_domaine(
     let materiel = InfoDerivationBackup {
         backup_key_id: backup_pub.backup_key_id.clone(),
         cle_id: cle_id.clone(),
-        eph_pub: derivation.eph_pub.clone(),
-        pqc_enc: derivation.enc.clone(),
-        pqc_algo: derivation.pqc_algo.clone(),
+        enc_pub: derivation.eph_pub.clone(),
+        enc_algo: "x448".to_string(),
+        pqc_enc_pub: derivation.enc.clone(),
+        pqc_enc_algo: derivation.pqc_algo.clone(),
     };
     enregistrer_cleid_backup_domaine(outbound, domain_name, Some(cle_id.as_str())).await?;
 
@@ -241,12 +242,12 @@ fn chiffrer_entree_pour_keymaster(
         version: entree.version,
         key_id: entree.keyId,
         domaines: entree.domaines,
-        eph_pub: entree.ephPub,
-        eph_algo: entree.ephAlgo,
+        enc_pub: entree.encPub,
+        enc_algo: entree.encAlgo,
         nonce: entree.nonce,
         ct: entree.ct,
-        pqc_pub: entree.pqcPub,
-        pqc_algo: entree.pqcAlgo,
+        pqc_enc_pub: entree.pqcEncPub,
+        pqc_enc_algo: entree.pqcEncAlgo,
     })
 }
 

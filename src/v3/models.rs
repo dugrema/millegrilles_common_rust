@@ -426,8 +426,8 @@ impl<'a> RestorePreflightResult<'a> {
         let secret: [u8; 32] = deduire_secret_backup_domaine(
             &backup_keys.x448_priv,
             backup_keys.mlkem_priv.as_ref(),
-            &info.eph_pub,
-            &info.pqc_enc,
+            &info.enc_pub,
+            &info.pqc_enc_pub,
         )?;
         let secret: CleSecreteX25519 = CleSecrete(secret);
 
@@ -682,14 +682,14 @@ pub struct CommandeAjouterCleDomaineV2 {
     /// **Note:** The client does NOT have access to backup keys (not even the public
     /// component). The CA creates the backup-wrapped payload server-side during V2
     /// dispatch. Fields below are the KeyMaster-facing (client-provided) wrap only.
-    pub eph_pub: String,
-    pub eph_algo: String,
+    pub enc_pub: String,
+    pub enc_algo: String,
     pub nonce: String,
     pub ct: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pqc_pub: Option<String>,
+    pub pqc_enc_pub: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pqc_algo: Option<String>,
+    pub pqc_enc_algo: Option<String>,
 }
 
 fn version_cle_entree_defaut() -> u8 { 2 }
@@ -703,12 +703,12 @@ impl CommandeAjouterCleDomaineV2 {
             keyId: self.key_id.clone(),
             version: self.version,
             domaines: self.domaines.clone(),
-            ephPub: self.eph_pub.clone(),
-            ephAlgo: self.eph_algo.clone(),
+            encPub: self.enc_pub.clone(),
+            encAlgo: self.enc_algo.clone(),
             nonce: self.nonce.clone(),
             ct: self.ct.clone(),
-            pqcPub: self.pqc_pub.clone(),
-            pqcAlgo: self.pqc_algo.clone(),
+            pqcEncPub: self.pqc_enc_pub.clone(),
+            pqcEncAlgo: self.pqc_enc_algo.clone(),
         }
     }
 
