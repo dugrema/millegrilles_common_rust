@@ -10,14 +10,15 @@ use chrono::serde::ts_milliseconds;
 use chrono::{DateTime, Utc};
 use jwt_simple::prelude::Deserialize;
 use millegrilles_cryptographie::chiffrage::{CleSecrete, FormatChiffrage};
-use millegrilles_cryptographie::cle_entree::{CleEntreeV2, calculer_backup_key_id, deduire_secret_backup_domaine};
+use millegrilles_cryptographie::cle_entree::{CleEntreeV2, calculer_backup_key_id, chiffrer_cle_secrete_v2, deduire_secret_backup_domaine};
 use millegrilles_cryptographie::chiffrage_cles::{CleDechiffrageX25519Impl, CleSecreteSerialisee};
-use millegrilles_cryptographie::maitredescles::{SignatureDomaines, generer_cle_avec_ca};
-use millegrilles_cryptographie::messages_structs::{DechiffrageInterMillegrilleOwned, MessageMilleGrillesOwned};
-use millegrilles_cryptographie::x25519::{CleDerivee, CleSecreteX25519};
-use millegrilles_cryptographie::x509::{EnveloppeCertificat, parse_encrypted_private_key};
+use millegrilles_cryptographie::ed25519_dalek::SigningKey;
+use millegrilles_cryptographie::maitredescles::SignatureDomaines;
+use millegrilles_cryptographie::messages_structs::MessageMilleGrillesOwned;
+use millegrilles_cryptographie::x25519::CleSecreteX25519;
+use millegrilles_cryptographie::x509::{AlgoCleX, EnveloppeCertificat, EnveloppePrivee, parse_encrypted_private_key};
 use mongodb::options::WriteModel;
-use millegrilles_cryptographie::openssl::pkey::{PKey, Private};
+use millegrilles_cryptographie::openssl::pkey::{Id, PKey, Private, Public};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -452,56 +453,76 @@ impl<'a> RestorePreflightResult<'a> {
     }
 }
 
+/// Generated domain key (V2 — D-027).
+///
+/// The secret is **random**: the CA-derived path (`generer_cle_avec_ca`) is
+/// removed. Client contract: a key is only considered safely stored once the
+/// KeyMaster/CA explicitly accepted it — the V2 command response is that
+/// handoff, and the CA generates the backup wrap server-side during dispatch
+/// (D-021). There is no CA-side derivability to preserve.
 #[derive(Clone)]
 pub struct GeneratedSecretKey {
+    /// V2 keyId — base64url Ed25519 signature, also the key identifier (§4.5)
     pub key_id: String,
-    pub secret_key: CleDerivee,
-    pub signature: SignatureDomaines,
-    pub encrypted_keys: HashMap<String, String>,
+    /// Random 32-byte secret
+    pub secret: CleSecrete<32>,
+    /// Ready-to-send KeyMaster V2 command (`ajouterCleDomainesV2`)
+    pub commande: CommandeAjouterCleDomaineV2,
 }
 
 impl GeneratedSecretKey {
-    /// Make the secret value obvious
-    pub fn secret_key(&self) -> &CleSecreteX25519 {
-        &self.secret_key.secret
+    /// Accessor for the secret value
+    pub fn secret_key(&self) -> &CleSecrete<32> {
+        &self.secret
     }
 
-    pub fn generate(domains: Vec<String>, ca: &EnveloppeCertificat, public_keys: Vec<&EnveloppeCertificat>) -> Result<Self, CommonError> {
-        // Generate secret key
-        let (new_key, secret_key) = generer_cle_avec_ca(
-            domains,
-            ca,
-            public_keys
-        )?;
+    /// Generate a new domain key and wrap it for the KeyMaster with the V2
+    /// `cle_entree` format (D-027): random secret, ephemeral X25519 ECDH
+    /// against the recipient certificate's X-Key extension (OID 1.2.3.4.7,
+    /// algo 0x01), keyId signed with the sender's Ed25519 key.
+    ///
+    /// Fails closed when no recipient carries an X25519 X-Key extension —
+    /// the V2 command has no legacy blob fallback.
+    pub fn generate(domains: Vec<String>, sender: &EnveloppePrivee, public_keys: Vec<&EnveloppeCertificat>) -> Result<Self, CommonError> {
+        // Random secret — no CA derivation (D-027).
+        let mut secret_bytes = [0u8; 32];
+        millegrilles_cryptographie::openssl::rand::rand_bytes(&mut secret_bytes).expect("rand_bytes");
 
-        // Convert to proper format
-        Self::from_dechiffrage_key(new_key, secret_key)
-    }
+        let signing_key: SigningKey = sender.try_into()?;
 
-    pub fn from_dechiffrage_key(
-        value: DechiffrageInterMillegrilleOwned,
-        secret_key: CleDerivee
-    ) -> Result<Self, CommonError> {
-        let key_id = match value.cle_id {
-            Some(inner) => inner,
-            None => return Err(CommonError::Str("Key id was not generated"))
+        // Select the recipient X25519 key from the X-Key certificate extension.
+        let mut keymaster_x_pub: Option<PKey<Public>> = None;
+        for certificat in public_keys {
+            if let Some(x_key) = certificat.get_x_key()? {
+                if x_key.algo == AlgoCleX::X25519 {
+                    keymaster_x_pub = Some(PKey::public_key_from_raw_bytes(&x_key.bytes, Id::X25519)
+                        .map_err(|e| CommonError::String(format!("GeneratedSecretKey Cle publique X25519 invalide : {:?}", e)))?);
+                    break
+                }
+            }
+        }
+        let keymaster_x_pub = match keymaster_x_pub {
+            Some(key) => key,
+            None => return Err(CommonError::Str("GeneratedSecretKey::generate Aucune cle de chiffrement X25519 disponible chez le destinataire (certificat pre-V2 ?)")),
         };
 
-        let signature = match value.signature {
-            Some(inner) => inner,
-            None => return Err(CommonError::Str("Key signature was not generated"))
-        };
-
-        let encrypted_keys: HashMap<String, String> = match value.cles {
-            Some(inner) => inner.into_iter().collect(),
-            None => return Err(CommonError::Str("Encrypted keys were not generated"))
-        };
+        let entree = chiffrer_cle_secrete_v2(&secret_bytes, &keymaster_x_pub, &signing_key, &domains)?;
+        let key_id = entree.keyId.clone();
 
         Ok(Self {
             key_id,
-            secret_key,
-            signature,
-            encrypted_keys,
+            secret: CleSecrete(secret_bytes),
+            commande: CommandeAjouterCleDomaineV2 {
+                version: entree.version,
+                key_id: entree.keyId,
+                domaines: entree.domaines,
+                enc_pub: entree.encPub,
+                enc_algo: entree.encAlgo,
+                nonce: entree.nonce,
+                ct: entree.ct,
+                pqc_enc_pub: entree.pqcEncPub,
+                pqc_enc_algo: entree.pqcEncAlgo,
+            },
         })
     }
 }
@@ -529,14 +550,16 @@ impl TryFrom<GeneratedSecretKey> for DecryptedKey {
 
     fn try_from(value: GeneratedSecretKey) -> Result<Self, Self::Error> {
         let serialized_key = CleSecreteSerialisee::from_cle_secrete(
-            value.secret_key.secret.clone(),
+            value.secret.clone(),
             Some(value.key_id.clone()),
             None, None::<&str>, None::<&str>,
         )?;
         Ok(Self {
-            signature: Some(value.signature),
+            // V2 (D-027): no SignatureDomaines — the keyId signature inside the
+            // cle_entree entry provides sender non-repudiation.
+            signature: None,
             key: serialized_key,
-            secret: value.secret_key.secret,
+            secret: value.secret,
         })
     }
 }

@@ -1,7 +1,6 @@
-use crate::chiffrage_cle::CommandeAjouterCleDomaine;
 use crate::common_messages::{BackupEvent, ReponseRequeteDechiffrageV2, RequeteDechiffrage};
 use crate::constantes::Securite::L1Public;
-use crate::constantes::{Securite, BACKUP_EVENEMENT_MAJ, COMMANDE_AJOUTER_CLE_DOMAINES, DOMAINE_NOM_MAITREDESCLES, EVENEMENT_PRESENCE_DOMAINE, MAITREDESCLES_REQUETE_DECHIFFRAGE_V2, PKI_DOMAINE_NOM, PKI_REQUETE_CERTIFICAT, REQUETE_CERT_MAITREDESCLES};
+use crate::constantes::{Securite, BACKUP_EVENEMENT_MAJ, COMMANDE_AJOUTER_CLE_DOMAINES_V2, DOMAINE_NOM_MAITREDESCLES, EVENEMENT_PRESENCE_DOMAINE, MAITREDESCLES_REQUETE_DECHIFFRAGE_V2, PKI_DOMAINE_NOM, PKI_REQUETE_CERTIFICAT, REQUETE_CERT_MAITREDESCLES};
 use crate::error::Error as CommonError;
 use crate::generateur_messages::{RoutageMessageAction, RoutageMessageReponse};
 use crate::middleware::ReponseEnveloppe;
@@ -13,7 +12,6 @@ use chrono::{DateTime, Duration, Utc};
 use jwt_simple::prelude::Serialize;
 use millegrilles_cryptographie::messages_structs::MessageKind;
 use millegrilles_cryptographie::x509::EnveloppeCertificat;
-use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Facade that exposes methods to easily send different types of messages
@@ -229,19 +227,17 @@ impl MessageOutboundFacade {
         // Default timeout of 15 seconds
         let timeout = timeout.unwrap_or_else(|| 15_000);
 
-        // Save each key individually
+        // Save each key as a V2 command (D-027): random secret wrapped with the
+        // V2 cle_entree format for the KeyMaster's X-Key extension. The CA
+        // creates the backup wrap server-side during dispatch (D-021).
         for key in keys {
-            let add_key_command = CommandeAjouterCleDomaine {
-                cles: Cow::Borrowed(&key.encrypted_keys),
-                signature: Cow::Borrowed(&key.signature)
-            };
             let routing = RoutageMessageAction::builder(
                 DOMAINE_NOM_MAITREDESCLES,
-                COMMANDE_AJOUTER_CLE_DOMAINES,
+                COMMANDE_AJOUTER_CLE_DOMAINES_V2,
                 vec![Securite::L1Public])
                 .timeout_blocking(timeout)
                 .build();
-            let response = match self.send_command(routing, add_key_command).await? {
+            let response = match self.send_command(routing, &key.commande).await? {
                 Some(response) => response,
                 None => return Err(CommonError::Str("No response received when saving key"))
             };

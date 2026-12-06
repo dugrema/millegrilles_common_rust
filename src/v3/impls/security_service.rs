@@ -242,10 +242,9 @@ impl ChiffrageService for SecurityServiceImpl {
             .map(|k| k.as_ref())
             .collect();
 
-        let ca = self.private_key.enveloppe_ca.as_ref();
-
-        // Generate secret key
-        GeneratedSecretKey::generate(domains.to_owned(), ca, public_keys_ref)
+        // V2 generation (D-027): random secret wrapped for the KeyMaster's
+        // X-Key extension — no CA derivation, the sender signs the keyId.
+        GeneratedSecretKey::generate(domains.to_owned(), self.private_key.as_ref(), public_keys_ref)
     }
 
     async fn digest_file(&self, path: &Path, code: Code, base: Base) -> Result<String, CommonError> {

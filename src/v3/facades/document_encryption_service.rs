@@ -54,7 +54,7 @@ impl DocumentEncryptionServiceImpl {
             *guard = Some(key.clone());
         }
         {
-            let cle_mgs4: CleSecreteMgs4 = key.secret_key.secret.clone();
+            let cle_mgs4: CleSecreteMgs4 = key.secret.clone();
             let key_id = key.key_id.clone();
             let mut guard = self.key_cache.lock().expect("Lock poisoned");
             guard.insert(key_id, cle_mgs4);
@@ -98,7 +98,7 @@ impl DocumentEncryptionService for DocumentEncryptionServiceImpl {
     async fn encrypt<S>(&self, value: &S) -> Result<EncryptedDocument, CommonError> where S: Serialize + Sync {
         let secret_key = self.get_key().await?;
         let value = serde_json::to_vec(value)?;
-        let cipher = CipherMgs4::with_secret(CleSecreteCipher::CleSecrete(secret_key.secret_key.secret))?;
+        let cipher = CipherMgs4::with_secret(CleSecreteCipher::CleSecrete(secret_key.secret.clone()))?;
         let encrypted_value = cipher.to_vec(&value)?;
         let mut encrypted_document = EncryptedDocument::try_from(encrypted_value)?;
 
