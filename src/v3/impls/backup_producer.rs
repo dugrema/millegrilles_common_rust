@@ -196,7 +196,7 @@ async fn process_incremental_file_operations(
     let mut work_file = tokio::io::BufWriter::new(File::create(&incremental_workfile_path).await?);
 
     // Write the backup header to the file before starting the stream
-    let key_id = match &domain_info.key.key.cle_id {
+    let key_id = match &domain_info.key.key.keyId {
         Some(key_id) => key_id.as_str(),
         None => return Err(CommonError::Str("No key_id in key set")),
     };
@@ -452,7 +452,7 @@ async fn process_concatenated_file_operations(
     debug!("Map keys for decryption");
     let mut keys_map = HashMap::new();
     for key in keys.into_iter() {
-        let key_id = match key.key.cle_id.as_ref() {
+        let key_id = match key.key.keyId.as_ref() {
             Some(key_id) => key_id,
             None => return Err(CommonError::Str("No key_id/domain signature in key set"))
         };
@@ -462,7 +462,7 @@ async fn process_concatenated_file_operations(
     debug!("Prepare work file: {:?}", workfile_path);
     let mut work_file = tokio::io::BufWriter::new(File::create(&workfile_path).await?);
 
-    let key_id = match &domain_info.key.key.cle_id {
+    let key_id = match &domain_info.key.key.keyId {
         Some(key_id) => key_id.as_str(),
         None => return Err(CommonError::Str("No key_id in key set")),
     };

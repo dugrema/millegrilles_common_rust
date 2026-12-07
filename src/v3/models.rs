@@ -1,6 +1,6 @@
 use crate::backup_v2::{FichierArchiveBackup, HeaderFichierArchive, InfoDerivationBackup, TypeArchive};
 use crate::certificats::VerificateurPermissions;
-use crate::common_messages::ResponseRequestDechiffrageV2Cle;
+
 use crate::error::Error as CommonError;
 use crate::v3::facades::message_inbound::MessageValidated;
 use millegrilles_cryptographie::base64::Engine;
@@ -534,14 +534,16 @@ pub struct DecryptedKey {
     pub secret: CleSecreteX25519,
 }
 
-impl TryFrom<ResponseRequestDechiffrageV2Cle> for DecryptedKey {
+impl TryFrom<CleSecreteSerialisee> for DecryptedKey {
     type Error = CommonError;
 
-    fn try_from(value: ResponseRequestDechiffrageV2Cle) -> Result<Self, Self::Error> {
-        let signature = value.signature.clone();
-        let key: CleSecreteSerialisee = value.try_into()?;
+    fn try_from(key: CleSecreteSerialisee) -> Result<Self, Self::Error> {
+        // structfix §2.1: la reponse `dechiffrageV2` ne porte plus de
+        // `signature` (champ supprime — obsolete). Les cles V2 sont identifiees
+        // par leur keyId; pour les cles V1 legacy, `key.keyId` porte l'ancienne
+        // valeur `cle_id` (DB doc §8/A1).
         let secret: CleSecreteX25519 = key.cle_secrete()?;
-        Ok(Self {signature, key, secret})
+        Ok(Self {signature: None, key, secret})
     }
 }
 

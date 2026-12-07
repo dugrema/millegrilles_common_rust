@@ -7,7 +7,7 @@ use millegrilles_cryptographie::base64::{engine::general_purpose::STANDARD_NO_PA
 use chrono::{DateTime, Utc};
 use tracing::{error, info};
 use millegrilles_cryptographie::chiffrage::{FormatChiffrage, formatchiffragestr};
-use millegrilles_cryptographie::chiffrage_cles::{CleChiffrageHandler, CleDechiffrageX25519Impl};
+use millegrilles_cryptographie::chiffrage_cles::{CleChiffrageHandler, CleDechiffrageX25519Impl, CleSecreteSerialisee};
 use millegrilles_cryptographie::heapless;
 use millegrilles_cryptographie::maitredescles::{generer_cle_avec_ca, SignatureDomaines};
 use millegrilles_cryptographie::messages_structs::{DechiffrageInterMillegrilleOwned, MessageMilleGrillesOwned};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use crate::bson::Document;
 use crate::certificats::{ordered_map, VerificateurPermissions};
-use crate::common_messages::{ReponseRequeteDechiffrageV2, RequeteDechiffrage, ResponseRequestDechiffrageV2Cle};
+use crate::common_messages::{ReponseRequeteDechiffrageV2, RequeteDechiffrage};
 use crate::constantes::*;
 use crate::generateur_messages::{GenerateurMessages, RoutageMessageAction};
 use crate::recepteur_messages::TypeMessage;
@@ -405,19 +405,22 @@ pub async fn ajouter_cles_domaine<M>(middleware: &M, domain_signature: Signature
     Ok(())
 }
 
-pub async fn get_cles_rechiffrees_v2<M,D,C>(middleware: &M, domaine: D, cle_ids: Vec<C>, inclure_signature: Option<bool>)
-    -> Result<Vec<ResponseRequestDechiffrageV2Cle>, CommonError>
+/// Recupere les cles dechiffrees aupres du maitre des cles (`dechiffrageV2`).
+///
+/// structfix §2.1: le parametre `inclure_signature` est supprime (champ
+/// obsolete de la reponse) et les cles sont retournees comme
+/// [`CleSecreteSerialisee`] — struct unique convergee (secret_base64/keyId).
+pub async fn get_cles_rechiffrees_v2<M,D,C>(middleware: &M, domaine: D, cle_ids: Vec<C>)
+    -> Result<Vec<CleSecreteSerialisee>, CommonError>
     where M: GenerateurMessages, D: ToString, C: ToString
 {
     let domaine = domaine.to_string();
-    let cle_ids: Vec<String> = cle_ids.into_iter().map(|c| c.to_string()).collect();
+    let key_ids: Vec<String> = cle_ids.into_iter().map(|c| c.to_string()).collect();
 
     let requete = RequeteDechiffrage {
         domaine,
-        liste_hachage_bytes: None,
-        cle_ids: Some(cle_ids),
+        key_ids: Some(key_ids),
         certificat_rechiffrage: None,
-        inclure_signature,
     };
 
     let routage = RoutageMessageAction::builder(

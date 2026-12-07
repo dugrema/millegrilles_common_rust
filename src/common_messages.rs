@@ -2,7 +2,7 @@ use tracing::{error};
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use millegrilles_cryptographie::chiffrage::{FormatChiffrage, optionformatchiffragestr};
+use millegrilles_cryptographie::chiffrage::FormatChiffrage;
 use mongodb::bson::{bson, Bson};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,12 +10,10 @@ use serde_json::Value;
 
 use millegrilles_cryptographie::messages_structs::epochseconds;
 use millegrilles_cryptographie::chiffrage_cles::CleSecreteSerialisee;
-use millegrilles_cryptographie::heapless;
-use millegrilles_cryptographie::maitredescles::SignatureDomaines;
 
 use crate::dechiffrage::DataChiffre;
 
-use crate::error::Error as CommonError;
+
 
 use crate::recepteur_messages::TypeMessage;
 
@@ -252,24 +250,28 @@ pub struct DataDechiffre {
 // }
 
 /// Requete de dechiffrage de cles par domaine/ids
+///
+/// structfix §2.1 (decisions 2026-12-07) : `cle_ids` → **`keyIds`** (les cles
+/// V1 legacy envoient leurs anciennes valeurs `cle_id` sous `keyIds` — DB doc
+/// §8/A1, formats disjoints, aucune collision) ; `liste_hachage_bytes` et
+/// `inclure_signature` supprimes (obsolete — A5).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RequeteDechiffrage {
     /// Domaine auquel appartiennent les cles
     pub domaine: String,
-    /// Obsolete : liste de hachage bytes correspondant aux cles (maintenant cle_id)
-    pub liste_hachage_bytes: Option<Vec<String>>,
-    /// Liste de cle_id a rechiffrer
-    pub cle_ids: Option<Vec<String>>,
+    /// Liste de keyIds a rechiffrer (V2 `keyId` ou valeur `cle_id` legacy V1)
+    #[serde(rename = "keyIds")]
+    pub key_ids: Option<Vec<String>>,
     /// Certificat a utiliser pour la reponse chiffree
     pub certificat_rechiffrage: Option<Vec<String>>,
-    /// Si true, la reponse ajoute l'element signature avec cle_id et
-    pub inclure_signature: Option<bool>,
 }
 
 /// Requete de dechiffrage avec cles fournies
+///
+/// structfix §2.2 : champ `signature` supprime (obsolete, decide 2026-12-07 —
+/// removal safe).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RequeteDechiffrageMessage {
-    pub signature: SignatureDomaines,
     pub cles: HashMap<String, String>,
 }
 
@@ -297,58 +299,20 @@ pub struct ReponseDechiffrage {
     pub code: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ResponseRequestDechiffrageV2Cle {
-    pub cle_secrete_base64: String,
-    pub cle_id: Option<String>,
-    #[serde(default, with="optionformatchiffragestr")]
-    pub format: Option<FormatChiffrage>,
-    pub nonce: Option<String>,
-    pub verification: Option<String>,
-    pub signature: Option<SignatureDomaines>,
-}
-
-impl From<CleSecreteSerialisee> for ResponseRequestDechiffrageV2Cle {
-    fn from(value: CleSecreteSerialisee) -> Self {
-        Self {
-            cle_secrete_base64: value.cle_secrete_base64.to_string(),
-            cle_id: match &value.cle_id {Some(inner) => Some(inner.to_string()), None => None},
-            format: value.format.clone(),
-            nonce: match &value.nonce {Some(inner) => Some(inner.to_string()), None => None},
-            verification: match &value.verification {Some(inner) => Some(inner.to_string()), None => None},
-            signature: None,
-        }
-    }
-}
-
-impl TryInto<CleSecreteSerialisee> for ResponseRequestDechiffrageV2Cle {
-    type Error = CommonError;
-
-    fn try_into(self) -> Result<CleSecreteSerialisee, CommonError> {
-        Ok(CleSecreteSerialisee {
-            cle_secrete_base64: heapless::String::try_from(self.cle_secrete_base64.as_str()).map_err(|_| CommonError::Str("TryInto<CleSecreteSerialisee>  cle_secrete_base64"))?,
-            cle_id: match &self.cle_id {Some(inner) => {
-                let value = heapless::String::try_from(inner.as_str()).map_err(|_| CommonError::Str("TryInto<CleSecreteSerialisee> cle_id"))?;
-                Some(value)
-            }, None => None},
-            format: self.format.clone(),
-            nonce: match &self.nonce {Some(inner) => {
-                let value = heapless::String::try_from(inner.as_str()).map_err(|_| CommonError::Str("TryInto<CleSecreteSerialisee> nonce"))?;
-                Some(value)
-            }, None => None},
-            verification: match &self.verification {Some(inner) => {
-                let value = heapless::String::try_from(inner.as_str()).map_err(|_| CommonError::Str("TryInto<CleSecreteSerialisee> verification"))?;
-                Some(value)
-            }, None => None},
-        })
-    }
-}
+// structfix §2.1 (decide 2026-12-07) : `ResponseRequestDechiffrageV2Cle` et
+// `CleSecreteSerialisee` convergent en **une seule struct** —
+// [`CleSecreteSerialisee`] (millegrilles_cryptographie::chiffrage_cles), avec
+// les renommages cassants decides: `cle_secrete_base64` → `secret_base64`,
+// `cle_id` → `keyId` (valeurs legacy V1 conservees — DB doc §8/A1), champ
+// `signature` supprime (obsolete). `format`/`nonce`/`verification` conserves
+// pour les donnees legacy en production (D-026). Les conversions manuelles
+// From/TryInto sont supprimees (plus besoin: type unique).
 
 #[derive(Serialize, Deserialize)]
 pub struct ReponseRequeteDechiffrageV2 {
     pub ok: bool,
     pub code: usize,
-    pub cles: Option<Vec<ResponseRequestDechiffrageV2Cle>>,
+    pub cles: Option<Vec<CleSecreteSerialisee>>,
     pub err: Option<String>,
 }
 

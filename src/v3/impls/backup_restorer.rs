@@ -75,7 +75,7 @@ pub async fn restore_preflight_check<'a>(
             Ok(keys) => {
                 let mut keys_map = HashMap::new();
                 for key in keys.into_iter() {
-                    let key_id = match key.key.cle_id.as_ref() {
+                    let key_id = match key.key.keyId.as_ref() {
                         Some(key_id) => key_id,
                         None => Err(CommonError::Str("No key_id/domain signature in key set"))?
                     };
@@ -92,7 +92,7 @@ pub async fn restore_preflight_check<'a>(
         let keys = load_backup_keys(outbound, &file_list).await?;
         let mut keys_map = HashMap::new();
         for key in keys.into_iter() {
-            let key_id = match key.key.cle_id.as_ref() {
+            let key_id = match key.key.keyId.as_ref() {
                 Some(key_id) => key_id,
                 None => Err(CommonError::Str("No key_id/domain signature in key set"))?
             };

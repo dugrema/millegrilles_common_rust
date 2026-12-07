@@ -170,18 +170,19 @@ impl MessageOutboundFacade {
         self.messaging.respond(response, routing).await
     }
 
+    /// Recupere et dechiffre des cles aupres du maitre des cles (`dechiffrageV2`).
+    ///
+    /// structfix §2.1: le parametre `include_signature` est supprime — le champ
+    /// `signature` de la reponse est obsolete (decide 2026-12-07).
     pub async fn get_keys(
         &self,
         domain: &str,
         key_ids: Vec<String>,
-        include_signature: Option<bool>
     ) -> Result<Vec<DecryptedKey>, CommonError> {
         let request = RequeteDechiffrage {
             domaine: domain.to_string(),
-            liste_hachage_bytes: None,
-            cle_ids: Some(key_ids),
+            key_ids: Some(key_ids),
             certificat_rechiffrage: None,
-            inclure_signature: include_signature,
         };
 
         let routing = RoutageMessageAction::builder(

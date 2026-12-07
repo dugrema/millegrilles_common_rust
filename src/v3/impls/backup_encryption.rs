@@ -105,7 +105,11 @@ pub async fn get_domain_backup_key(
 }
 
 async fn load_backup_key(outbound: &MessageOutboundFacade, domain: &str, key_id: &str) -> Result<DecryptedKey, CommonError> {
-    let reponse = outbound.get_keys(domain, vec![key_id.to_string()], Some(true)).await?;
+    // structfix §2.1: la reponse `dechiffrageV2` ne porte plus de signature —
+    // les cles chargees ici sont des cles V2 derivees (signature: None); le
+    // chemin legacy CA-era (signature present) n'est plus alimente par le
+    // maitre des cles V2-only.
+    let reponse = outbound.get_keys(domain, vec![key_id.to_string()]).await?;
     match reponse.into_iter().next() {
         Some(key) => Ok(key),
         None => Err(CommonError::String(format!("Backup key id {} not found", key_id)))
@@ -123,7 +127,7 @@ pub async fn load_backup_keys(outbound: &MessageOutboundFacade, backup_files: &V
     }
     let key_count = key_ids.len();
     let domain = match domain { Some(domain) => domain, None => return Err(CommonError::Str("No file/domain provided"))};
-    let reponse = outbound.get_keys(domain.as_str(), key_ids.into_iter().collect(), Some(true)).await?;
+    let reponse = outbound.get_keys(domain.as_str(), key_ids.into_iter().collect()).await?;
     if reponse.len() == key_count {
         Ok(reponse)
     } else {

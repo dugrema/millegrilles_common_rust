@@ -72,7 +72,7 @@ impl DocumentEncryptionServiceImpl {
         }
 
         // Attempt to fetch key from keymaster
-        let mut result = self.outbound.get_keys(self.domain.as_str(), vec![key_id.to_string()], None).await?;
+        let mut result = self.outbound.get_keys(self.domain.as_str(), vec![key_id.to_string()]).await?;
         if result.is_empty() {
             return Err(crate::error::Error::Str("Key not found"))
         }

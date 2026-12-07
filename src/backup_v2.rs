@@ -410,38 +410,15 @@ async fn recuperer_cle_backup<M>(middleware: &M, domaine_backup: &str) -> Result
 
     let cle_backup_domaine = match reponse_cle_id {
         Some(cle_id_backup) => {
-            debug!("recuperer_cle_backup Charger la cle a partir du maitre des cles");
-            let cles = match get_cles_rechiffrees_v2(
-                middleware, domaine_backup, vec![cle_id_backup.as_str()], Some(true)).await {
-                Ok(c) => c,
-                Err(e) => {
-                    error!("Key {} unknown to MaitreDesCles, read all available backup files and resubmit encrypted keys.", cle_id_backup);
-                    return if let Err(e2) = resubmit_backup_keys(middleware, domaine_backup, cle_id_backup.as_str()).await {
-                        Err(CommonError::String(format!("Backup of {} failed (missing key). Key resubmission failed: {:?} Original error: {:?}", domaine_backup, e2, e)))
-                    } else {
-                        Err(CommonError::String(format!("Backup of {} failed (missing key). Encrypted backup keys have been resubmitted - you can now decrypt manually and retry the backup. Original error: {:?}", domaine_backup, e)))
-                    }
-                }
-            };
-
-            if cles.len() != 1 {
-                Err(format!("backup_v2.recuperer_cle_backup Mauvais nombre de cles recus: {:?}", cles.len()))?;
-            }
-            let cle = &cles[0];
-
-            // Decoder la cle secrete
-            let mut cle_secrete = CleSecreteX25519 {0: [0u8;32]};
-            cle_secrete.0.copy_from_slice(base64_nopad.decode(&cle.cle_secrete_base64)?.as_slice());
-            let signature_cle = match cle.signature.as_ref() {
-                Some(inner) => inner.clone(),
-                None => Err("Signature cle n'as pas ete recue")?
-            };
-
-            CleBackupDomaine {
-                cle: cle_secrete,
-                cle_id: cle_id_backup,
-                signature_cle,
-            }
+            // structfix §2.1 (decide 2026-12-07): les champs `inclure_signature`
+            // et `signature` sont supprimes de la reponse `dechiffrageV2`. Ce
+            // fil legacy (thread_backup_v2) requiert la SignatureDomaines V1 de
+            // la cle de backup — il ne peut plus etre alimente par un maitre
+            // des cles V2. Le service de backup v3 (v3/impls/backup_*) est le
+            // remplaçant; echec explicite plutot qu'archive sans material de cle.
+            return Err(CommonError::String(format!(
+                "backup_v2.recuperer_cle_backup Obsolete: cle de backup {} — la signature V1 (SignatureDomaines) n'est plus renvoyee par dechiffrageV2 (structfix). Utiliser le service de backup v3 (v3/impls/backup_*).",
+                cle_id_backup)))
         }
         None => {
             debug!("recuperer_cle_backup Generer une nouvelle cle de backup");
@@ -1184,17 +1161,18 @@ pub async fn charger_cles_backup<M>(middleware: &M, domaine: &str, fichiers: &Ve
     let mut cles = HashMap::new();
     if nombre_cles_a_charger > 0 {
         let reponse_cles = get_cles_rechiffrees_v2(
-            middleware, domaine, vec_cle_ids, Some(false)).await?;
+            middleware, domaine, vec_cle_ids).await?;
         // if reponse_cles.len() != 1 {
         //     Err(format!("backup_v2.recuperer_cle_backup Mauvais nombre de cles recus: {:?}", reponse_cles.len()))?;
         // }
         for cle in reponse_cles {
-            let cle_id = match cle.cle_id {
-                Some(inner) => inner,
-                None => Err("backup_v2.charger_cles_backup Reponse cle sans cle_id")?
+            // structfix §2.1: `cle_id` → `keyId` (valeurs legacy V1 conservees).
+            let cle_id = match cle.keyId.as_ref() {
+                Some(inner) => inner.to_string(),
+                None => Err("backup_v2.charger_cles_backup Reponse cle sans keyId")?
             };
             let mut cle_secrete = CleSecreteX25519 { 0: [0u8; 32] };
-            cle_secrete.0.copy_from_slice(base64_nopad.decode(&cle.cle_secrete_base64)?.as_slice());
+            cle_secrete.0.copy_from_slice(base64_nopad.decode(&cle.secret_base64)?.as_slice());
             cles.insert(cle_id, cle_secrete);
         }
 
@@ -2083,6 +2061,11 @@ pub async fn emettre_evenement_backup<M>(middleware: &M, domaine: &str, event: B
     }
 }
 
+// Dead code depuis le structfix: seul l'appelant `recuperer_cle_backup` (fil
+// legacy thread_backup_v2, desuet — voir commentaire Obsolete ci-dessus) le
+// consumait. Laissée en place: la suppression du fil V1 complet (thread +
+// middleware_db_v2) est une tache separee; a supprimer avec elle.
+#[allow(dead_code)]
 async fn resubmit_backup_keys<M>(middleware: &M, domaine: &str, missing_key_id: &str) -> Result<(), CommonError>
     where M: MongoDao + GenerateurMessages + ValidateurX509 + CleChiffrageHandler
 {
