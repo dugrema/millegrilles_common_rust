@@ -11,7 +11,7 @@ use mongodb::ClientSession;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub struct TransactionServiceImpl {
     config: Arc<dyn ConfigService>,
@@ -124,24 +124,83 @@ impl TransactionService for TransactionServiceImpl {
         &self,
         aggregator: TransactionOperationAggregator,
     ) -> Result<(), CommonError> {
-        let mut session = self.mongo.get_session().await?;
-        session.start_transaction().await?;
+        let mut attempt: u32 = 0;
+        loop {
+            let mut session = self.mongo.get_session().await?;
+            session.start_transaction().await?;
 
-        // Run the operations within a database session - will rollback everything on error
-        match run_transaction_aggregator(
-            self.mongo.as_ref(),
-            &mut session, aggregator,
-            self.tracking_table.as_str()
-        ).await {
-            Ok(_) => {
-                session.commit_transaction().await?;
-                Ok(())
-            },
-            Err(e) => {
-                session.abort_transaction().await?;
-                Err(e)
-            },
+            // Run the operations within a database session - will rollback everything on error.
+            // The aggregator is cloned so it can be re-run as-is if a transient error aborts the
+            // transaction (the batch is atomic: tracking rows and data operations share the same
+            // transaction, so a rolled-back batch leaves no partial state).
+            let op_result = run_transaction_aggregator(
+                self.mongo.as_ref(),
+                &mut session, aggregator.clone(),
+                self.tracking_table.as_str()
+            ).await;
+
+            let result = match op_result {
+                Ok(_) => session.commit_transaction().await.map_err(CommonError::from),
+                Err(e) => {
+                    // Abort the transaction (best effort - the operation error is what matters)
+                    if let Err(abort_error) = session.abort_transaction().await {
+                        warn!("Error aborting transaction after failed aggregator operations: {:?}", abort_error);
+                    }
+                    Err(CommonError::from(e))
+                }
+            };
+
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if attempt < RUN_AGGREGATOR_MAX_ATTEMPTS - 1 && is_transient_transaction_error(&e) {
+                        attempt += 1;
+                        let delay_ms = RUN_AGGREGATOR_RETRY_BASE_DELAY_MS * 2u64.pow(attempt - 1);
+                        warn!(
+                            "Transient transaction error (attempt {} of {}), retrying in {} ms: {:?}",
+                            attempt + 1, RUN_AGGREGATOR_MAX_ATTEMPTS, delay_ms, e
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
         }
+    }
+}
+
+/// Maximum number of attempts (initial try + retries) when running an aggregator batch.
+///
+/// MongoDB can transiently abort a transaction - e.g. when WiredTiger is under dirty-cache
+/// pressure and eviction gets stuck, it rolls back the transaction pinning the oldest
+/// transaction ID ("Transaction has the oldest pinned transaction ID", WiredTiger error
+/// -31800 / WT_OLDEST_FOR_EVICTION), which surfaces as a WriteConflict (code 112) labeled
+/// "TransientTransactionError". Retrying is safe: the aborted batch is rolled back
+/// completely (tracking rows and data operations share one transaction).
+const RUN_AGGREGATOR_MAX_ATTEMPTS: u32 = 5;
+
+/// Base delay between retry attempts in milliseconds, grows exponentially
+/// (250 ms, 500 ms, 1 s, 2 s). A pause matters: immediate retries of eviction rollbacks
+/// can livelock while the cache is under pressure (see MongoDB JIRA SERVER-61454).
+const RUN_AGGREGATOR_RETRY_BASE_DELAY_MS: u64 = 1_000;
+
+/// Checks if an error is a transient transaction error that can be retried.
+/// The server labels retryable transaction aborts with "TransientTransactionError"
+/// (errorLabels in the command response); WriteConflict is also accepted as a fallback.
+fn is_transient_transaction_error(error: &CommonError) -> bool {
+    match error {
+        CommonError::MongDb(mongo_error) => {
+            if mongo_error.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR) {
+                return true
+            }
+            matches!(
+                mongo_error.kind.as_ref(),
+                mongodb::error::ErrorKind::Command(command_error)
+                    if command_error.code == 112 || command_error.code_name == "WriteConflict"
+            )
+        },
+        _ => false
     }
 }
 
