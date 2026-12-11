@@ -1097,7 +1097,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 2.0.117",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -2578,7 +2578,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "millegrilles_common_rust"
-version = "2026.8.19"
+version = "2026.9.1"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -2619,8 +2619,8 @@ dependencies = [
 
 [[package]]
 name = "millegrilles_cryptographie"
-version = "2026.8.2"
-source = "git+https://git.maple.maceroc.com/millegrilles_cryptographie.git?tag=2026.8-release#a83ba200933356e9bddc552403e553d8d24b8059"
+version = "2026.9.1"
+source = "git+https://git.maple.maceroc.com/millegrilles_cryptographie.git?branch=keymaster_ksym_pqc#23db2ef7f237097436eda60e1ac11e5c936efe0a"
 dependencies = [
  "base64 0.23.1",
  "blake2",
