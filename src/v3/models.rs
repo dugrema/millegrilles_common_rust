@@ -10,15 +10,18 @@ use chrono::serde::ts_milliseconds;
 use chrono::{DateTime, Utc};
 use jwt_simple::prelude::Deserialize;
 use millegrilles_cryptographie::chiffrage::{CleSecrete, FormatChiffrage};
-use millegrilles_cryptographie::cle_entree::{CleEntreeV2, calculer_backup_key_id, chiffrer_cle_secrete_v2, deduire_secret_backup_domaine};
-use millegrilles_cryptographie::chiffrage_cles::{CleDechiffrageX25519Impl, CleSecreteSerialisee};
+use millegrilles_cryptographie::cle_entree::{CleEntreeV2, calculer_backup_key_id, deduire_secret_backup_domaine};
+use millegrilles_cryptographie::chiffrage_cles::{
+    CleDechiffrageX25519Impl, CleSecreteSerialisee, OptionsChiffrageCles,
+    chiffrer_cle_secrete_v2_depuis_plan, selectionner_plan_chiffrage,
+};
 use millegrilles_cryptographie::ed25519_dalek::SigningKey;
 use millegrilles_cryptographie::maitredescles::SignatureDomaines;
 use millegrilles_cryptographie::messages_structs::MessageMilleGrillesOwned;
 use millegrilles_cryptographie::x25519::CleSecreteX25519;
-use millegrilles_cryptographie::x509::{AlgoCleX, EnveloppeCertificat, EnveloppePrivee, parse_encrypted_private_key};
+use millegrilles_cryptographie::x509::{EnveloppeCertificat, EnveloppePrivee, parse_encrypted_private_key};
 use mongodb::options::WriteModel;
-use millegrilles_cryptographie::openssl::pkey::{Id, PKey, Private, Public};
+use millegrilles_cryptographie::openssl::pkey::{PKey, Private};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -477,12 +480,17 @@ impl GeneratedSecretKey {
     }
 
     /// Generate a new domain key and wrap it for the KeyMaster with the V2
-    /// `cle_entree` format (D-027): random secret, ephemeral X25519 ECDH
-    /// against the recipient certificate's X-Key extension (OID 1.2.3.4.7,
-    /// algo 0x01), keyId signed with the sender's Ed25519 key.
+    /// `cle_entree` format (D-027): random secret, keyId signed with the
+    /// sender's Ed25519 key.
     ///
-    /// Fails closed when no recipient carries an X25519 X-Key extension —
-    /// the V2 command has no legacy blob fallback.
+    /// Le plan de chiffrement est selectionne depuis les extensions du
+    /// certificat destinataire (X-Key OID 1.2.3.4.7 requise — algo X25519,
+    /// X448, P-384 ou P-521; X-PQC-Key OID 1.2.3.4.8 → entree hybride), via
+    /// [`selectionner_plan_chiffrage`] + [`chiffrer_cle_secrete_v2_depuis_plan`].
+    ///
+    /// Politique A (2026-12-11): le premier certificat portant un X-Key
+    /// exploitable gagne (un seul KeyMaster actif). Echec ferme quand aucun
+    /// certificat n'a de X-Key (D-029 — pas de repli legacy).
     pub fn generate(domains: Vec<String>, sender: &EnveloppePrivee, public_keys: Vec<&EnveloppeCertificat>) -> Result<Self, CommonError> {
         // Random secret — no CA derivation (D-027).
         let mut secret_bytes = [0u8; 32];
@@ -490,23 +498,30 @@ impl GeneratedSecretKey {
 
         let signing_key: SigningKey = sender.try_into()?;
 
-        // Select the recipient X25519 key from the X-Key certificate extension.
-        let mut keymaster_x_pub: Option<PKey<Public>> = None;
+        let options = OptionsChiffrageCles::default();
+        let mut entree: Option<CleEntreeV2> = None;
+        let mut derniere_erreur: Option<String> = None;
         for certificat in public_keys {
-            if let Some(x_key) = certificat.get_x_key()? {
-                if x_key.algo == AlgoCleX::X25519 {
-                    keymaster_x_pub = Some(PKey::public_key_from_raw_bytes(&x_key.bytes, Id::X25519)
-                        .map_err(|e| CommonError::String(format!("GeneratedSecretKey Cle publique X25519 invalide : {:?}", e)))?);
-                    break
+            match selectionner_plan_chiffrage(certificat, &options) {
+                Ok(plan) => {
+                    entree = Some(chiffrer_cle_secrete_v2_depuis_plan(
+                        &secret_bytes,
+                        &plan,
+                        &signing_key,
+                        &domains,
+                    ).map_err(|e| CommonError::String(format!(
+                        "GeneratedSecretKey: erreur de wrap pour le plan selectionne : {:?}", e)))?);
+                    break;
                 }
+                Err(e) => derniere_erreur = Some(e.to_string()),
             }
         }
-        let keymaster_x_pub = match keymaster_x_pub {
-            Some(key) => key,
-            None => return Err(CommonError::Str("GeneratedSecretKey::generate Aucune cle de chiffrement X25519 disponible chez le destinataire (certificat pre-V2 ?)")),
+        let entree = match entree {
+            Some(entree) => entree,
+            None => return Err(CommonError::String(format!(
+                "GeneratedSecretKey::generate: aucun certificat destinataire avec X-Key exploitable (extension OID 1.2.3.4.7) — derniere erreur: {}",
+                derniere_erreur.unwrap_or_else(|| "aucun certificat".to_string())))),
         };
-
-        let entree = chiffrer_cle_secrete_v2(&secret_bytes, &keymaster_x_pub, &signing_key, &domains)?;
         let key_id = entree.keyId.clone();
 
         Ok(Self {
@@ -740,5 +755,220 @@ impl CommandeAjouterCleDomaineV2 {
     /// `keyId` is the key identifier in V2 — base64url of the signature itself (§4.5).
     pub fn get_cle_id(&self) -> &str {
         self.key_id.as_str()
+    }
+}
+
+#[cfg(test)]
+mod tests_generated_secret_key {
+    // GeneratedSecretKey::generate — chemin d'enregistrement de cles sortant
+    // (generate_new_key → save_keys): l'algorithme de wrap est selectionne
+    // depuis les extensions du certificat destinataire (X-Key OID 1.2.3.4.7,
+    // X-PQC-Key OID 1.2.3.4.8). Politique A: premier certificat avec X-Key
+    // exploitable (un seul KeyMaster actif).
+    use super::*;
+    use millegrilles_cryptographie::cle_entree;
+    use millegrilles_cryptographie::cle_x::{self, AlgoCleX};
+    use millegrilles_cryptographie::ed25519_dalek::VerifyingKey;
+    use millegrilles_cryptographie::kem::{self, MlkemParam};
+    use millegrilles_cryptographie::openssl::asn1::Asn1Time;
+    use millegrilles_cryptographie::openssl::hash::MessageDigest;
+    use millegrilles_cryptographie::openssl::pkey::{PKey, Private};
+    use millegrilles_cryptographie::openssl::x509::{X509Builder, X509NameBuilder};
+    use millegrilles_cryptographie::x509::{
+        AlgoClePQ, ClePubliquePQ, ClePubliqueX, PrivateKeyEncryptionKey,
+        PrivateKeyPostQuantumEncryptionKey,
+    };
+
+    /// Certificat Ed25519 auto-signe avec extensions X-Key (si `cle_x_priv`)
+    /// et/ou X-PQC-Key (algorithme + octets bruts ML-KEM).
+    fn certificat_auto_signe(
+        cle_ed_priv: &PKey<Private>,
+        cle_x_priv: Option<&PKey<Private>>,
+        cle_pqc: Option<(&AlgoClePQ, &[u8])>,
+    ) -> String {
+        let mut nom = X509NameBuilder::new().unwrap();
+        nom.append_entry_by_text("CN", "mg-v2-test").unwrap();
+        let nom = nom.build();
+
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(3).unwrap();
+        builder.set_subject_name(&nom).unwrap();
+        builder.set_issuer_name(&nom).unwrap();
+        builder.set_pubkey(cle_ed_priv).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        if let Some(x_priv) = cle_x_priv {
+            let algo = cle_x::algo_depuis_cle(x_priv.as_ref()).unwrap();
+            let raw = cle_x::cle_publique_brute(x_priv.as_ref(), algo).unwrap();
+            let cle_x = ClePubliqueX::new(algo, raw).unwrap();
+            builder.append_extension(cle_x.extension_x509().unwrap()).unwrap();
+        }
+        if let Some((algo_pq, pq_raw)) = cle_pqc {
+            let cle_pq = ClePubliquePQ::new(*algo_pq, pq_raw.to_vec()).unwrap();
+            builder.append_extension(cle_pq.extension_x509().unwrap()).unwrap();
+        }
+        builder.sign(cle_ed_priv, MessageDigest::null()).unwrap();
+        let cert = builder.build();
+        String::from_utf8(cert.to_pem().unwrap()).unwrap()
+    }
+
+    /// Enveloppe auto-servante (sert de destinataire et/ou d'expediteur) avec
+    /// cle X-Key de l'algorithme demande et optionnellement cle ML-KEM-768.
+    fn enveloppe_auto(algo_x: AlgoCleX, avec_pqc: bool) -> EnveloppePrivee {
+        let cle_ed = PKey::generate_ed25519().unwrap();
+        let cle_x = cle_x::generer_pair_ephemere(algo_x).unwrap();
+
+        let (cle_pqc_ext, mlkem_priv) = if avec_pqc {
+            let (priv_pq, _pub_der, pub_raw) = kem::generer_mlkem(MlkemParam::Mlkem768).unwrap();
+            let ext = ClePubliquePQ::new(AlgoClePQ::Mlkem768, pub_raw).unwrap();
+            let runtime = PrivateKeyPostQuantumEncryptionKey { algo: AlgoClePQ::Mlkem768, key: priv_pq };
+            (Some(ext), Some(runtime))
+        } else {
+            (None, None)
+        };
+
+        let cert_pem = certificat_auto_signe(
+            &cle_ed,
+            Some(&cle_x),
+            cle_pqc_ext.as_ref().map(|c| (&c.algo, c.bytes.as_slice())),
+        );
+        let enveloppe_pub = EnveloppeCertificat::try_from(cert_pem.as_str()).unwrap();
+        let enveloppe_ca = enveloppe_pub.clone();
+        EnveloppePrivee::new(
+            enveloppe_pub,
+            enveloppe_ca,
+            cle_ed,
+            PrivateKeyEncryptionKey { algo: algo_x, key: cle_x },
+            vec![cert_pem.clone()],
+            cert_pem,
+            String::new(),
+            mlkem_priv,
+        )
+    }
+
+    /// Certificat sans extension X-Key (pre-V2) — doit echouer (D-029).
+    fn enveloppe_sans_x_key() -> EnveloppePrivee {
+        let cle_ed = PKey::generate_ed25519().unwrap();
+        let cert_pem = certificat_auto_signe(&cle_ed, None, None);
+        let enveloppe_pub = EnveloppeCertificat::try_from(cert_pem.as_str()).unwrap();
+        let cle_x = PKey::generate_x25519().unwrap();
+        let enveloppe_ca = enveloppe_pub.clone();
+        EnveloppePrivee::new(
+            enveloppe_pub,
+            enveloppe_ca,
+            cle_ed,
+            PrivateKeyEncryptionKey { algo: AlgoCleX::X25519, key: cle_x },
+            vec![cert_pem.clone()],
+            cert_pem,
+            String::new(),
+            None,
+        )
+    }
+
+    fn sender_verifying(enveloppe: &EnveloppePrivee) -> VerifyingKey {
+        let raw = enveloppe.enveloppe_pub.pubkey().unwrap();
+        let arr: &[u8; 32] = raw.as_slice().try_into().unwrap();
+        VerifyingKey::from_bytes(arr).unwrap()
+    }
+
+    fn domaines() -> Vec<String> { vec!["Test".to_string()] }
+
+    #[test]
+    fn generate_classique_tous_algorithms() {
+        // Chaque algo X-Key du certificat destinataire doit produire une
+        // entree dechiffrable par le KeyMaster (cle privee runtime).
+        for algo in [AlgoCleX::X25519, AlgoCleX::X448, AlgoCleX::P384, AlgoCleX::P521] {
+            let destinataire = enveloppe_auto(algo, false);
+            let expediteur = enveloppe_auto(AlgoCleX::X25519, false);
+
+            let cle = GeneratedSecretKey::generate(
+                domaines(),
+                &expediteur,
+                vec![destinataire.enveloppe_pub.as_ref()],
+            ).unwrap();
+
+            // Champs de la commande V2.
+            assert_eq!(algo.nom(), cle.commande.enc_algo);
+            assert_eq!(None, cle.commande.pqc_enc_algo);
+            assert_eq!(None, cle.commande.pqc_enc_pub);
+            assert_eq!(cle.key_id, cle.commande.key_id);
+            assert_eq!(2, cle.commande.version);
+
+            // Round trip: la commande reconstruite se dechiffre avec la cle
+            // privee classique du destinataire + la signature expediteur.
+            let entree = cle.commande.construire_entree();
+            assert!(!entree.est_hybride());
+            let secret = cle_entree::dechiffrer_cle_secrete_v2(
+                &entree,
+                &destinataire.private_encryption_key.key,
+                &sender_verifying(&expediteur),
+            ).unwrap();
+            assert_eq!(cle.secret.0, secret);
+        }
+    }
+
+    #[test]
+    fn generate_hybride_x25519_mlkem768() {
+        // Certificat avec X-Key + X-PQC-Key → entree hybride automatique.
+        let destinataire = enveloppe_auto(AlgoCleX::X25519, true);
+        let expediteur = enveloppe_auto(AlgoCleX::X25519, false);
+
+        let cle = GeneratedSecretKey::generate(
+            domaines(),
+            &expediteur,
+            vec![destinataire.enveloppe_pub.as_ref()],
+        ).unwrap();
+
+        assert_eq!("x25519", cle.commande.enc_algo);
+        assert_eq!(Some("mlkem-768".to_string()), cle.commande.pqc_enc_algo);
+        let pqc_ct = cle.commande.pqc_enc_pub.as_ref().unwrap();
+        assert_eq!(1088, cle_entree::b64url_decode(pqc_ct).unwrap().len());
+
+        let entree = cle.commande.construire_entree();
+        assert!(entree.est_hybride());
+        let secret = cle_entree::dechiffrer_cle_secrete_v2_hybride(
+            &entree,
+            &destinataire.private_encryption_key.key,
+            destinataire.private_post_quantum_encryption_key.as_ref().unwrap().key.as_ref(),
+            &sender_verifying(&expediteur),
+        ).unwrap();
+        assert_eq!(cle.secret.0, secret);
+    }
+
+    #[test]
+    fn generate_sans_x_key_echoue() {
+        // D-029 — pas de repli legacy: certificat pre-V2 → erreur.
+        let destinataire = enveloppe_sans_x_key();
+        let expediteur = enveloppe_auto(AlgoCleX::X25519, false);
+        let resultat = GeneratedSecretKey::generate(
+            domaines(),
+            &expediteur,
+            vec![destinataire.enveloppe_pub.as_ref()],
+        );
+        assert!(resultat.is_err(), "un certificat sans X-Key doit echouer");
+    }
+
+    #[test]
+    fn generate_politique_a_premier_x_key_gagne() {
+        // Politique A: le premier certificat SANS X-Key est ignore, le
+        // premier avec X-Key exploitable gagne.
+        let sans_x = enveloppe_sans_x_key();
+        let avec_p384 = enveloppe_auto(AlgoCleX::P384, false);
+        let expediteur = enveloppe_auto(AlgoCleX::X25519, false);
+
+        let cle = GeneratedSecretKey::generate(
+            domaines(),
+            &expediteur,
+            vec![sans_x.enveloppe_pub.as_ref(), avec_p384.enveloppe_pub.as_ref()],
+        ).unwrap();
+        assert_eq!("secp384r1", cle.commande.enc_algo);
+
+        let entree = cle.commande.construire_entree();
+        let secret = cle_entree::dechiffrer_cle_secrete_v2(
+            &entree,
+            &avec_p384.private_encryption_key.key,
+            &sender_verifying(&expediteur),
+        ).unwrap();
+        assert_eq!(cle.secret.0, secret);
     }
 }
