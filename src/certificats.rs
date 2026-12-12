@@ -314,7 +314,7 @@ pub fn build_store_path_v2(ca_path: &Path) -> Result<millegrilles_cryptographie:
     Ok(validator)
 }
 
-pub fn charger_enveloppe_privee<V>(path_cert: &Path, path_cle: &Path, x25519_key_path: &Path, validateur: Arc<V>)
+pub fn charger_enveloppe_privee<V>(path_cert: &Path, path_cle: &Path, xkey_key_path: &Path, validateur: Arc<V>)
     -> Result<EnveloppePrivee, Error>
     where V: ValidateurX509
 {
@@ -335,9 +335,9 @@ pub fn charger_enveloppe_privee<V>(path_cert: &Path, path_cle: &Path, x25519_key
     let chaine_pem = enveloppe.chaine_pem()?;
 
     // Charger la cle de chiffrement classique (X25519 ou X448) — obligatoire
-    let pem_x25519 = read_to_string(x25519_key_path)
-        .map_err(|e| Error::String(format!("charger_enveloppe_privee: impossible de charger x25519 key {:?}: {:?}", x25519_key_path, e)))?;
-    let private_encryption_key = PrivateKeyEncryptionKey::depuis_pem(&pem_x25519)?;
+    let pem_xkey = read_to_string(xkey_key_path)
+        .map_err(|e| Error::String(format!("charger_enveloppe_privee: impossible de charger xkey (cle de chiffrement classique) {:?}: {:?}", xkey_key_path, e)))?;
+    let private_encryption_key = PrivateKeyEncryptionKey::depuis_pem(&pem_xkey)?;
 
     let enveloppe_privee = EnveloppePrivee {
         enveloppe_pub: Arc::new(enveloppe),

@@ -298,20 +298,20 @@ impl BackupPreflightResult {
 /// the classical algorithm); the derived secret itself is never persisted.
 pub struct BackupPrivateKeys {
     pub x448_priv: PKey<Private>,
-    pub mlkem_priv: PKey<Private>,
+    pub pqckey_priv: PKey<Private>,
 }
 
 impl BackupPrivateKeys {
     /// Load both PEM files (encrypted PKCS#8, password-protected).
     pub fn from_pem_files(
         x448_path: &Path,
-        mlkem_path: &Path,
+        pqckey_path: &Path,
         x448_password: &str,
-        mlkem_password: &str,
+        pqckey_password: &str,
     ) -> Result<Self, CommonError> {
         let x448_priv = parse_encrypted_private_key(x448_path, x448_password)?;
-        let mlkem_priv = parse_encrypted_private_key(mlkem_path, mlkem_password)?;
-        Ok(Self { x448_priv, mlkem_priv })
+        let pqckey_priv = parse_encrypted_private_key(pqckey_path, pqckey_password)?;
+        Ok(Self { x448_priv, pqckey_priv })
     }
 
     /// Identifier of the system backup key matching these private keys
@@ -429,7 +429,7 @@ impl<'a> RestorePreflightResult<'a> {
 
         let secret: [u8; 32] = deduire_secret_backup_domaine(
             &backup_keys.x448_priv,
-            backup_keys.mlkem_priv.as_ref(),
+            backup_keys.pqckey_priv.as_ref(),
             &info.enc_pub,
             &info.pqc_enc_pub,
         )?;
@@ -818,7 +818,7 @@ mod tests_generated_secret_key {
         let cle_ed = PKey::generate_ed25519().unwrap();
         let cle_x = cle_x::generer_pair_ephemere(algo_x).unwrap();
 
-        let (cle_pqc_ext, mlkem_priv) = if avec_pqc {
+        let (cle_pqc_ext, pqckey_priv) = if avec_pqc {
             let (priv_pq, _pub_der, pub_raw) = kem::generer_mlkem(MlkemParam::Mlkem768).unwrap();
             let ext = ClePubliquePQ::new(AlgoClePQ::Mlkem768, pub_raw).unwrap();
             let runtime = PrivateKeyPostQuantumEncryptionKey { algo: AlgoClePQ::Mlkem768, key: priv_pq };
@@ -842,7 +842,7 @@ mod tests_generated_secret_key {
             vec![cert_pem.clone()],
             cert_pem,
             String::new(),
-            mlkem_priv,
+            pqckey_priv,
         )
     }
 
