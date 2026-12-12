@@ -12,11 +12,13 @@ use crate::v3::facades::message_outbound::MessageOutboundFacade;
 use crate::v3::{ChiffrageService, ConfigService};
 use millegrilles_cryptographie::chiffrage::CleSecrete;
 use millegrilles_cryptographie::cle_entree;
-use millegrilles_cryptographie::chiffrage_cles::CleSecreteSerialisee;
+use millegrilles_cryptographie::chiffrage_cles::{
+    CleSecreteSerialisee, OptionsChiffrageCles,
+    chiffrer_cle_secrete_v2_depuis_plan, selectionner_plan_chiffrage,
+};
 use millegrilles_cryptographie::ed25519_dalek::SigningKey;
-use millegrilles_cryptographie::openssl::pkey::{Id, PKey, Public};
+use millegrilles_cryptographie::openssl::pkey::{Id, PKey};
 use millegrilles_cryptographie::x25519::CleSecreteX25519;
-use millegrilles_cryptographie::x509::AlgoCleX;
 
 /// Nom du fichier local persistant les materiel de re-derivation V2 (D-020/D-022).
 /// Le materiel n'est **pas secret** — il est de toute facon publie dans l'en-tete
@@ -38,7 +40,8 @@ pub const NOM_FICHIER_DERIVATION: &str = "derivation_backup.json";
 /// * **Derivation path** — no key registered or the online key is gone: a fresh
 ///   secret is derived from the system backup key (X448 ECDH + ML-KEM
 ///   encapsulation), mirrored to KeyMaster via `ajouterCleDomainesV2`
-///   (classical-only wrap), registered via `setCleidBackupDomaine` and the
+///   (wrap selectionne depuis le certificat KeyMaster — X-Key/X-PQC-Key),
+///   registered via `setCleidBackupDomaine` and the
 ///   material is persisted locally.
 pub async fn get_domain_backup_key(
     config: &dyn ConfigService,
@@ -221,30 +224,36 @@ fn chiffrer_entree_pour_keymaster(
     let certificate = config.get_configuration_pki().get_enveloppe_privee();
     let signing_key: SigningKey = (&*certificate).try_into()?;
 
-    // Pick KeyMaster's X25519 encryption key from the registered public keys.
-    // (The KeyMaster service registers its own certificate as encryption key.)
-    let mut keymaster_x_pub: Option<PKey<Public>> = None;
+    // Plan de chiffrement depuis les extensions du certificat KeyMaster
+    // (X-Key OID 1.2.3.4.7 requise — X25519, X448, P-384 ou P-521; X-PQC-Key
+    // OID 1.2.3.4.8 → entree hybride). Politique A (2026-12-11): premier
+    // certificat avec X-Key exploitable (un seul KeyMaster actif); echec
+    // ferme sinon (D-029).
+    let options = OptionsChiffrageCles::default();
+    let domaines = vec![domain_name.to_string()];
+    let mut entree: Option<cle_entree::CleEntreeV2> = None;
+    let mut derniere_erreur: Option<String> = None;
     for certificat in chiffrage.get_encryption_publickeys() {
-        if let Some(x_key) = certificat.get_x_key()? {
-            if x_key.algo == AlgoCleX::X25519 {
-                let pub_key = PKey::public_key_from_raw_bytes(&x_key.bytes, Id::X25519)
-                    .map_err(|e| CommonError::String(format!("Cle X25519 KeyMaster invalide: {:?}", e)))?;
-                keymaster_x_pub = Some(pub_key);
-                break
+        match selectionner_plan_chiffrage(certificat.as_ref(), &options) {
+            Ok(plan) => {
+                entree = Some(chiffrer_cle_secrete_v2_depuis_plan(
+                    cle_secrete,
+                    &plan,
+                    &signing_key,
+                    &domaines,
+                ).map_err(|e| CommonError::String(format!(
+                    "chiffrer_entree_pour_keymaster: erreur de wrap : {:?}", e)))?);
+                break;
             }
+            Err(e) => derniere_erreur = Some(e.to_string()),
         }
     }
-    let keymaster_x_pub = match keymaster_x_pub {
-        Some(key) => key,
-        None => return Err(CommonError::Str("Aucune cle de chiffrement X25519 KeyMaster disponible")),
+    let entree = match entree {
+        Some(entree) => entree,
+        None => return Err(CommonError::String(format!(
+            "Aucun certificat KeyMaster avec X-Key exploitable (extension OID 1.2.3.4.7) — derniere erreur: {}",
+            derniere_erreur.unwrap_or_else(|| "aucun certificat".to_string())))),
     };
-
-    let entree = cle_entree::chiffrer_cle_secrete_v2(
-        cle_secrete,
-        &keymaster_x_pub,
-        &signing_key,
-        &vec![domain_name.to_string()],
-    )?;
 
     Ok(CommandeAjouterCleDomaineV2 {
         version: entree.version,
